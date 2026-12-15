@@ -192,7 +192,9 @@ def parse_stores(root, cities):
 
 
 # ---------- מחירים ----------
-def parse_prices(root, fname):
+def parse_prices(root, fname, dups=None):
+    """dups: רשימה (לא חובה) – כל ברקוד שמופיע פעמיים באותו קובץ נרשם בה: [ברקוד, שם, מחיר ראשון, מחיר שני].
+    עד 15/12 כפילות נמחקה בשקט (נשאר האחרון). ההתנהגות לבוט לא השתנתה – רק נרשם (אורי 15/12)."""
     cid = deep(root, "chainid")
     sid = norm_id(deep(root, "storeid"))
     if not sid:
@@ -204,9 +206,16 @@ def parse_prices(root, fname):
         code = norm_id(kid(it, "itemcode"))
         p = num(kid(it, "itemprice"))
         if not code or not p or p <= 0: continue
-        items[code] = {"name": re.sub(r'\s+', ' ', kid(it, "itemname", "itemnm")),
-                       "price": p, "w": kid(it, "bisweighted") == "1"}
+        name = re.sub(r'\s+', ' ', kid(it, "itemname", "itemnm"))
+        if dups is not None and code in items: dups.append([code, name or items[code]["name"], items[code]["price"], p])
+        items[code] = {"name": name, "price": p, "w": kid(it, "bisweighted") == "1"}
     return cid, sid, items
+
+
+def dup_summary(dups, max_ex=20):
+    """סיכום כפילויות לסניף: כמה, כמה במחיר שונה (החמורות), ודוגמאות – החמורות קודם"""
+    diff = [d for d in dups if abs(d[2] - d[3]) > 0.009]
+    return {"n": len(dups), "diff_price": len(diff), "ex": (diff + [d for d in dups if d not in diff])[:max_ex]}
 
 
 # ---------- מבצעים ----------
@@ -279,18 +288,21 @@ def build_chain(files, chain, cities, now=None):
         if "promofull" in b or "promo_full" in b: kinds["promo"].append(f)
         elif "pricefull" in b or "price_full" in b: kinds["price"].append(f)
         elif "store" in b: kinds["stores"].append(f)
-    stores, per_store, latest = {}, {}, {}
+    stores, per_store, latest, dup_by = {}, {}, {}, {}
     for f in kinds["stores"]:
         try: stores.update(parse_stores(parse_xml(read_any(f)), cities))
         except Exception as ex: print("stores parse error", f, ex)
     for f in sorted(kinds["price"], key=file_ts):
+        dups = []
         try:
-            cid, sid, items = parse_prices(parse_xml(read_any(f)), f)
+            cid, sid, items = parse_prices(parse_xml(read_any(f)), f, dups)
         except Exception as ex:
             print("price parse error", f, ex); continue
         if not sid or not items: continue
         key = f"{cid}-{sid}"
         per_store[key] = items; latest[key] = file_ts(f)
+        if dups: dup_by[key] = dup_summary(dups)
+        else: dup_by.pop(key, None)                          # קובץ חדש יותר של אותו סניף – בלי כפילויות
     promo_n = 0
     for f in sorted(kinds["promo"], key=file_ts):
         try:
@@ -357,7 +369,10 @@ def build_chain(files, chain, cities, now=None):
            "stats": {"store_files": len(kinds["stores"]), "price_files": len(kinds["price"]), "promo_files": len(kinds["promo"]),
                      "stores_with_prices": len(prices), "promo_hits": promo_n, "stores_listed": len(stores), "stores_with_club": len(club),
                      "meat_stores": sum(1 for r in prices.values() if any(k.startswith("M") for k in r))},
-           "meat_samples": sorted(meat_seen), "meat_matched": {k: sorted(v) for k, v in mnames.items()}}
+           "meat_samples": sorted(meat_seen), "meat_matched": {k: sorted(v) for k, v in mnames.items()},
+           "dups": {k: v for k, v in dup_by.items() if k in prices}}   # כפילויות בקבצי המחירים לפי סניף (לבוט ההתראות)
+    out["stats"]["dup_lines"] = sum(v["n"] for v in out["dups"].values())
+    out["stats"]["dup_diff_price"] = sum(v["diff_price"] for v in out["dups"].values())
     return out
 
 
@@ -452,12 +467,14 @@ def apply_delta(prev, files, now):
         return "promo" if "promo" in b else ("price" if "price" in b else "")
     upd = stores_upd = promo_n = 0
     for f in sorted((f for f in files if kind(f) == "price"), key=file_ts):
-        try: cid, sid, items = parse_prices(parse_xml(read_any(f)), f)
+        dups = []
+        try: cid, sid, items = parse_prices(parse_xml(read_any(f)), f, dups)
         except Exception as ex: print("delta price parse error", f, ex); continue
         key = f"{cid}-{sid}"
         if key not in prev["prices"] or not items: continue
         ts = file_ts(f)
         if _ts12(ts) <= _ts12(prev["stores"].get(key, {}).get("ts")): continue
+        if dups: prev.setdefault("dups", {})[key] = dict(dup_summary(dups), delta=ts)   # כפילות גם בקובץ שינויים
         row = prev["prices"][key]
         for code, it in items.items():
             if not is_barcode(code, it): continue

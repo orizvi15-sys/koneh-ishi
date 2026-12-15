@@ -1461,6 +1461,24 @@ def _():
     j2 = app.in_store_pick(D, s_["key"], {"name": "קקאו", "qty": 1, "price": P[lo] * 10}, i0)
     assert j2 is None, D.items[j2][1]                                              # מחיר רחוק פי 2.5 – לא
 
+@test("כפילויות בקובץ מחירים (15/12): ברקוד שמופיע פעמיים נרשם ולא נמחק בשקט; המחיר לבוט לא השתנה")
+def _():
+    sys.path.insert(0, os.path.join(ROOT, "tools")); import collect
+    xml = ("<root><ChainId>7290000000001</ChainId><StoreId>7</StoreId><Items>"
+           "<Item><ItemCode>7290000000011</ItemCode><ItemName>חלב 3%</ItemName><ItemPrice>6.90</ItemPrice></Item>"
+           "<Item><ItemCode>7290000000028</ItemCode><ItemName>במבה</ItemName><ItemPrice>5.00</ItemPrice></Item>"
+           "<Item><ItemCode>7290000000011</ItemCode><ItemName>חלב 3%</ItemName><ItemPrice>7.90</ItemPrice></Item>"
+           "<Item><ItemCode>7290000000028</ItemCode><ItemName>במבה</ItemName><ItemPrice>5.00</ItemPrice></Item>"
+           "</Items></root>").encode()
+    dups = []
+    cid, sid, items = collect.parse_prices(collect.parse_xml(xml), "PriceFull7290000000001-001-007-202612150000.xml", dups)
+    assert len(items) == 2 and items["7290000000011"]["price"] == 7.9, items      # כמו קודם: האחרון נשאר
+    assert len(dups) == 2, dups
+    s = collect.dup_summary(dups)
+    assert s["n"] == 2 and s["diff_price"] == 1 and s["ex"][0][0] == "7290000000011", s   # החמורה (מחיר שונה) ראשונה
+    _, _, it2 = collect.parse_prices(collect.parse_xml(xml), "x.xml")              # בלי רשימה – עובד כמו פעם
+    assert it2 == items
+
 # ---------- סיכום ----------
 ok = sum(1 for r in RESULTS if r[0])
 for passed, name, err in RESULTS:
