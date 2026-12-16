@@ -234,6 +234,9 @@ def promo_file_issues(promos, prices, full=True, now=None):
             if pr["codes"] and len(miss) == len(pr["codes"]):
                 out["promo_item_unknown"].append(f"{tag} – {len(miss)} מוצרים שלא בקובץ המחירים")
             dp, q = pr["dp"], pr["minqty"] or 1
+            # 16/12: "פילה מושט 4 ב 55", "שניצל 2 ק"ג ב110" – המחיר הוא לכמה יחידות/ק"ג. מחלקים בכמות שבתיאור
+            mq = re.search(r'(\d+(?:\.\d+)?)\s*(?:ק"?ג|קילו|יח\'?|יחידות)?\s*ב\s*-?\s*₪?\s*\d', pr["desc"])
+            if dp and mq and float(mq.group(1)) >= 2: dp, q = dp / float(mq.group(1)), 1
             if dp and not pr["pct"] and len(pr["codes"]) == 1 and pr["codes"][0] in prices and q <= 1:
                 reg = prices[pr["codes"][0]]
                 # 16/12: הפרשי אגורות (₪11.78 מול ₪11.70 בשופרסל) הם עיגול של מבצע כמות – רק 2%+ ולפחות 50 אגורות
@@ -352,10 +355,9 @@ def scan_chain(files, chain="", chain_he="", prev=None, now=None, open_hour=8):
         if not cid or not sid: continue
         key = f"{cid}-{sid}"
         if dt >= by_store[key].get(k, (datetime.min, ""))[0]: by_store[key][k] = (dt, f)
-    # קבצים ישנים (שבוע+) של סניף שלא ברשימת הסניפים = סניף שנסגר והקובץ נשאר באתר – לא תקלה, לא בודקים
+    # סניף שלא ברשימת הסניפים ובלי קובץ מהיום = סניף שנסגר והקובץ נשאר באתר (שופרסל 685, יוחננוף מ-2024) – לא בודקים
     if stores_listed:
-        for key in [k for k, v in by_store.items() if k not in stores_listed
-                    and max(dt for dt, _ in v.values()) < datetime.combine(today, datetime.min.time()) - timedelta(days=7)]:
+        for key in [k for k, v in by_store.items() if k not in stores_listed and max(dt for dt, _ in v.values()).date() < today]:
             by_store.pop(key)
     cur, names, sizes = {}, {}, {}
     for key, kinds in by_store.items():
@@ -397,7 +399,12 @@ def scan_chain(files, chain="", chain_he="", prev=None, now=None, open_hour=8):
         judge = now.hour >= open_hour and len(listed & have_price) >= 0.5 * len(listed)
         no_price = sorted(s for s in listed - have_price if physical(s)) if judge else []
         no_promo = sorted(s for s in (listed & have_price) - have_promo if physical(s)) if judge else []
-        unlisted = sorted(have_price - listed)
+        # רשת עם כמה קודי רשת (סיטי מרקט): לקוד שאין לו קובץ חנויות בכלל – לא "חסר ברשימה" אלא "אין קובץ חנויות"
+        cids = {s.split("-")[0] for s in listed}
+        unlisted = sorted(s for s in have_price - listed if s.split("-")[0] in cids)
+        orphan = sorted({s.split("-")[0] for s in have_price} - cids)
+        if orphan: findings.append(F("high", "no_stores_file", "קוד רשת שמפרסם מחירים בלי קובץ חנויות משלו", "stores_file",
+                                     len(orphan), [], [f"קוד רשת {c}" for c in orphan]))
         if no_price: findings.append(F("critical", "no_price_file", "סניף ברשימת הסניפים – בלי קובץ מחירים מלא", "full_daily",
                                        len(no_price), no_price, [f"{s} {sname(s)}" for s in no_price]))
         if no_promo: findings.append(F("critical", "no_promo_file", "סניף עם קובץ מחירים – בלי קובץ מבצעים מלא", "full_daily",

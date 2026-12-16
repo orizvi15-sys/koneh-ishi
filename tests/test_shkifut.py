@@ -113,7 +113,7 @@ def _():
 
 @test("קובץ מלא מאתמול כשרוב הסניפים כבר פרסמו היום → 'לא פורסם היום'; לפני 08:00 – לא")
 def _():
-    fs = chain_dir(stores=("001", "002", "003"))
+    fs = chain_dir(stores=("001", "002", "003"), listed=("001", "002", "003", "004"))
     fs += [write(os.path.dirname(fs[0]), f"PriceFull{CH}-001-004-202612150600.gz", price_xml("004")),
            write(os.path.dirname(fs[0]), f"PromoFull{CH}-001-004-202612150600.gz", promo_xml("004", GOOD_PROMOS))]
     rep = checks.scan_chain(fs, now=NOW)
@@ -247,6 +247,17 @@ def _():
     assert "promo_not_cheaper" not in codes(rep), codes(rep)
     rep = checks.scan_chain(chain_dir(promos={"001": promo_xml("001", [promo("7", "x", ["7290000000042"], 13.9)])}), now=NOW)
     assert "promo_not_cheaper" in codes(rep), codes(rep)
+
+@test("קבצים אמיתיים 16/12 (2): מבצע '4 ב 55' / '2 ק\"ג ב110' – לפי יחידה; סניף שנסגר אתמול (לא ברשימה) – לא נבדק")
+def _():
+    ps = [promo("8", "פסטה 4 ב 25", ["7290000000035"], 25), promo("9", "אורז 2 ק\"ג ב20", ["7290000000042"], 20)]
+    rep = checks.scan_chain(chain_dir(promos={"001": promo_xml("001", ps)}), now=NOW)
+    assert "promo_not_cheaper" not in codes(rep), [f["ex"] for f in rep["findings"]]
+    ps = [promo("8", "פסטה 2 ב 30", ["7290000000035"], 30)]                          # ₪15 ליחידה מול ₪7.9 – כן
+    assert "promo_not_cheaper" in codes(checks.scan_chain(chain_dir(promos={"001": promo_xml("001", ps)}), now=NOW))
+    fs = chain_dir(stores=("001", "002"))
+    fs.append(write(os.path.dirname(fs[0]), f"PriceFull{CH}-001-685-202612150300.gz", price_xml("685")))
+    assert checks.scan_chain(fs, now=NOW)["findings"] == []
 
 @test("בדיקה לפני העלאה: קובץ תקין → 'אפשר להעלות'; מוצר שנשמט ונמכר בשאר הסניפים → 'לא להעלות'")
 def _():
