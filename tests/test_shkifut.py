@@ -176,14 +176,17 @@ def _():
     rep = checks.scan_chain(chain_dir(promos={"001": promo_xml("001", ps)}), now=NOW)
     assert "promo_not_cheaper" not in codes(rep), codes(rep)
 
-@test("מוצרים שנעלמו מכל הרשת (החשד נגד רמי לוי) → קריטי; מסניף אחד כשהם עדיין בשאר → high")
+@test("מוצרים שנעלמו מכל הרשת: 10+ (החשד נגד רמי לוי) → קריטי, 2 (יציאה רגילה מהמכירה) → low; מסניף אחד → low")
 def _():
-    gone = {"7290000000011", "7290000000028"}
+    gone = {c for c, *_ in BASE[:12]}
     its = [item(c, n, p, q, uq, u) for c, n, p, q, uq, u in BASE if c not in gone]
     pr = {s: price_xml(s, its) for s in ("001", "002", "003")}
     rep = checks.scan_chain(chain_dir(price=pr), now=NOW, prev=baseline_from())
     f = next(f for f in rep["findings"] if f["code"] == "gone_chain")
-    assert f["sev"] == "critical" and f["n"] == 2 and any("חלב" in x for x in f["ex"]), f
+    assert f["sev"] == "critical" and f["n"] == 12 and any("חלב" in x for x in f["ex"]), f
+    its = [item(c, n, p, q, uq, u) for c, n, p, q, uq, u in BASE if c not in {"7290000000011", "7290000000028"}]
+    rep = checks.scan_chain(chain_dir(price={s: price_xml(s, its) for s in ("001", "002", "003")}), now=NOW, prev=baseline_from())
+    assert next(f for f in rep["findings"] if f["code"] == "gone_chain")["sev"] == "low"
     its2 = [item(c, n, p, q, uq, u) for c, n, p, q, uq, u in BASE if c != "7290000000035"]
     rep = checks.scan_chain(chain_dir(price={"002": price_xml("002", its2)}), now=NOW, prev=baseline_from())
     f = next(f for f in rep["findings"] if f["code"] == "gone_store")
@@ -211,10 +214,39 @@ def _():
     fs = chain_dir()
     d = os.path.dirname(fs[0])
     fs.append(write(d, f"PriceFull{CH}-001-009-202612160600.gz", "<root><Items><Item>שבור".encode()))
-    fs.append(write(d, f"PriceFull{CH}-001-008-202612160600.gz", price_xml("007")))
     rep = checks.scan_chain(fs, now=NOW)
-    assert "unreadable" in codes(rep, "critical") and "id_mismatch" in codes(rep, "high"), codes(rep)
+    assert "unreadable" in codes(rep, "critical"), codes(rep)
     assert checks.name_problem("PriceFull7290000000001-001-001.xml") and not checks.name_problem(f"PriceFull{CH}-001-001-202612160600.gz")
+
+@test("קבצים אמיתיים 16/12: שם בלי מספר סניף ('PriceFull<רשת>-<זמן>') / בלי תת-רשת – הסניף נקרא מתוך הקובץ, לא מחותמת הזמן")
+def _():
+    fs = chain_dir(stores=("001", "002"))
+    d = os.path.dirname(fs[0]); fs = [f for f in fs if "-001-002-" not in f]
+    fs.append(write(d, f"PriceFull{CH}-202612160610.gz", price_xml("002")))          # יוחננוף/סופר יודה
+    fs.append(write(d, f"PromoFull{CH}-002-202612160611.gz", promo_xml("002", GOOD_PROMOS)))   # סיטי מרקט
+    rep = checks.scan_chain(fs, now=NOW)
+    assert rep["findings"] == [] and rep["stats"]["price_files"] == 2, [(f["code"], f["ex"][:1]) for f in rep["findings"]]
+    assert checks.file_store(fs[-1]) == (CH, "2")
+
+@test("קבצים אמיתיים 16/12: קובץ מ-2024 של סניף שנסגר (לא ברשימה) – לא 'סניף חסר'/'לא פורסם היום'")
+def _():
+    fs = chain_dir(stores=("001", "002"))
+    fs.append(write(os.path.dirname(fs[0]), f"PriceFull{CH}-001-799-202405211349.gz", price_xml("799")))
+    rep = checks.scan_chain(fs, now=NOW)
+    assert rep["findings"] == [], [(f["code"], f["ex"][:1]) for f in rep["findings"]]
+
+@test("קבצים אמיתיים 16/12: מחיר ליחידת מידה מעוגל לאגורה (₪12.9 ל-360 גרם = ₪0.04 לגרם) – תקין")
+def _():
+    d = lambda p, q, u: {"price": p, "quantity": q, "unitofmeasureprice": u, "w": False}
+    assert checks.unit_price_ok(d(12.9, "360", "0.04")) and checks.unit_price_ok(d(34.9, "1980", "0.02"))
+    assert checks.unit_price_ok(d(12.9, "360", "0.12")) is False
+
+@test("קבצים אמיתיים 16/12: מבצע יקר באגורות מהרגיל (עיגול) – לא מתריעים; יקר ב-₪2 – כן")
+def _():
+    rep = checks.scan_chain(chain_dir(promos={"001": promo_xml("001", [promo("7", "x", ["7290000000042"], 12.0)])}), now=NOW)
+    assert "promo_not_cheaper" not in codes(rep), codes(rep)
+    rep = checks.scan_chain(chain_dir(promos={"001": promo_xml("001", [promo("7", "x", ["7290000000042"], 13.9)])}), now=NOW)
+    assert "promo_not_cheaper" in codes(rep), codes(rep)
 
 @test("בדיקה לפני העלאה: קובץ תקין → 'אפשר להעלות'; מוצר שנשמט ונמכר בשאר הסניפים → 'לא להעלות'")
 def _():

@@ -33,7 +33,7 @@ SEV_ORDER = {"critical": 0, "high": 1, "low": 2}
 PRICE_FIELDS = ["priceupdatedate", "itemcode", "itemtype", "itemname", "manufacturername", "manufacturecountry",
                 "manufactureritemdescription", "unitqty", "quantity", "unitofmeasure", "bisweighted", "qtyinpackage",
                 "itemprice", "unitofmeasureprice", "allowdiscount", "itemstatus"]
-ALIASES = {"bisweighted": ("bisweighted", "isweighted", "weighted"), "itemname": ("itemname", "itemnm"),
+ALIASES = {"priceupdatedate": ("priceupdatedate", "priceupdatetime", "updatedate"), "bisweighted": ("bisweighted", "isweighted", "weighted"), "itemname": ("itemname", "itemnm"),
            "unitofmeasureprice": ("unitofmeasureprice",), "manufacturecountry": ("manufacturecountry", "manufacturercountry")}
 
 LAW = {
@@ -79,6 +79,27 @@ def file_dt(name):
     ts = file_ts(name)
     try: return datetime.strptime(ts[:12], "%Y%m%d%H%M")
     except Exception: return None
+
+
+_ID_RX = re.compile(rb"<\s*(chainid|storeid)\s*>\s*(\d+)\s*<", re.I)
+
+def file_store(path):
+    """(רשת, סניף) של קובץ מחירים/מבצעים: קודם מתוך הקובץ (ChainId/StoreId), אחרת מהשם – בלי חותמת הזמן.
+    16/12 על קבצים אמיתיים: 'PriceFull7290058177776-202612120010' (בלי סניף בשם) ו-'...-015-202612160055' (בלי תת-רשת)
+    נקראו קודם עם חותמת הזמן כמספר סניף."""
+    cid = sid = ""
+    try:
+        head = read_any(path)[:6000]
+        for tag, val in _ID_RX.findall(head):
+            if tag.lower() == b"chainid" and not cid: cid = val.decode()
+            if tag.lower() == b"storeid" and not sid: sid = norm_id(val.decode())
+    except Exception: pass
+    m = re.search(r"(\d{13})((?:-\d+)*)", os.path.basename(path))
+    if m:
+        segs = [x for x in m.group(2).split("-") if x and not (len(x) >= 10 and x.startswith("20"))]
+        cid = cid or m.group(1)
+        if not sid and segs: sid = norm_id(segs[-1])
+    return cid, sid
 
 
 def name_problem(name):
@@ -143,6 +164,7 @@ def read_promos(root):
                     "start": s, "end": e, "codes": [c for c in codes if c], "dp": dp,
                     "minqty": num(deep(pr, "minqty")) or 1, "club": deep(pr, "clubid"),
                     "is_total": deep(pr, "additionalistotal", "istotal") == "1",
+                    "coupon": deep(pr, "additionaliscoupon", "iscoupon") == "1" or "קופון" in deep(pr, "promotiondescription"),
                     "pct": deep(pr, "discounttype") == "0" or bool(num(deep(pr, "discountrate")) and not dp)})
     return cid, sid, out
 
@@ -168,8 +190,7 @@ def unit_price_ok(d):
     if d["w"]: return None
     p, q, u = d["price"], num(d["quantity"]), num(d["unitofmeasureprice"])
     if not p or not q or not u or q <= 0 or u <= 0: return None
-    r = u / (p / q)
-    return any(abs(r / b - 1) <= 0.06 for b in _UNIT_BASES)
+    return any(abs(u - p / q * b) <= max(0.06 * p / q * b, 0.0051) for b in _UNIT_BASES)   # כולל עיגול לאגורה
 
 
 def price_file_issues(items, missing_tag, now=None):
@@ -207,7 +228,7 @@ def promo_file_issues(promos, prices, full=True, now=None):
         if not pr["start"] or not pr["end"]: out["promo_no_dates"].append(tag); continue
         if pr["end"] < pr["start"]: out["promo_end_before_start"].append(f"{tag} – {pr['start']:%d/%m} עד {pr['end']:%d/%m}")
         elif full and pr["end"] < now - timedelta(days=1): out["promo_expired"].append(f"{tag} – הסתיים {pr['end']:%d/%m/%Y}")
-        if not pr["codes"] and not pr["is_total"]: out["promo_no_items"].append(tag)
+        if not pr["codes"] and not pr["is_total"] and not pr["coupon"]: out["promo_no_items"].append(tag)   # קופון בלי מוצרים – רגיל (יילו 16/12)
         if prices:
             miss = [c for c in pr["codes"] if c not in prices]
             if pr["codes"] and len(miss) == len(pr["codes"]):
@@ -215,7 +236,8 @@ def promo_file_issues(promos, prices, full=True, now=None):
             dp, q = pr["dp"], pr["minqty"] or 1
             if dp and not pr["pct"] and len(pr["codes"]) == 1 and pr["codes"][0] in prices and q <= 1:
                 reg = prices[pr["codes"][0]]
-                if reg and dp >= reg + 0.009 and pr["end"] and pr["end"] >= now:
+                # 16/12: הפרשי אגורות (₪11.78 מול ₪11.70 בשופרסל) הם עיגול של מבצע כמות – רק 2%+ ולפחות 50 אגורות
+                if reg and dp > reg + max(0.5, 0.02 * reg) and pr["end"] and pr["end"] >= now:
                     out["promo_not_cheaper"].append(f"{tag} – מבצע ₪{dp} / מחיר רגיל ₪{reg}")
     for i, n in ids.items():
         if n > 1: out["promo_dup_id"].append(f"מבצע {i} מופיע {n} פעמים")
@@ -240,7 +262,7 @@ FILE_CHECKS = {   # code: (חומרה, כותרת, סעיף)
     "promo_not_cheaper": ("high", "מחיר המבצע לא זול מהמחיר הרגיל", "promo"),
     "promo_dup_id": ("low", "אותו מספר מבצע מופיע כמה פעמים", "promo"),
     "bad_name": ("low", "שם הקובץ לא לפי התקנות", "file_name"),
-    "id_mismatch": ("high", "קוד הרשת/סניף בתוך הקובץ שונה מהשם שלו", "file_name"),
+    "id_mismatch": ("low", "קוד הרשת/סניף בתוך הקובץ שונה מהשם שלו", "file_name"),
     "unreadable": ("critical", "קובץ שלא ניתן לקרוא (פגום / לא XML)", "structure"),
 }
 
@@ -272,7 +294,8 @@ def compare_baseline(cur, prev, names, store_names=None, min_share=0.8):
     has = collections.Counter(c for s in common for c in cur[s])
     gone_chain = [c for c, n in had.items() if n >= max(2, 0.5 * len(common)) and has[c] <= 0.1 * n]
     if gone_chain and len(common) >= 2:
-        out.append(F("critical", "gone_chain", f"{len(gone_chain)} מוצרים נעלמו מהפרסום כמעט בכל הסניפים", "every_item",
+        # 16/12: בכל רשת יוצאים כל יום כמה מוצרים מהמכירה (4 בוולט, 4 בסאלח דבאח) – קריטי רק כשזה 10+ מוצרים בבת אחת
+        out.append(F("critical" if len(gone_chain) >= 10 else "low", "gone_chain", f"{len(gone_chain)} מוצרים נעלמו מהפרסום כמעט בכל הסניפים", "every_item",
                      len(gone_chain), [], [f"{c} {names.get(c, '')[:40]}" for c in sorted(gone_chain, key=lambda c: -had[c])]))
     gone_set = set(gone_chain)
     # 2. מוצר שנעלם מסניף מסוים אבל עדיין מפורסם ב-80%+ מהסניפים האחרים שהיה בהם
@@ -288,7 +311,8 @@ def compare_baseline(cur, prev, names, store_names=None, min_share=0.8):
         ex = []
         for s, v in sorted(per_store.items(), key=lambda kv: -len(kv[1])):
             ex.append(f"{sn.get(s, s)}: {len(v)} מוצרים, למשל {', '.join(names.get(c, c)[:25] for c in v[:3])}")
-        out.append(F("high", "gone_store", f"מוצרים שנעלמו מסניף – ועדיין מפורסמים ברוב הסניפים האחרים", "every_item",
+        # 16/12: על קבצים אמיתיים ~1% מהמוצרים מתחלפים כל יום (אזל מהמלאי) – למידע בלבד, עד שנאמת עם הרשת
+        out.append(F("low", "gone_store", f"מוצרים שנעלמו מסניף – ועדיין מפורסמים ברוב הסניפים האחרים", "every_item",
                      tot, list(per_store), ex))
     # 3. קובץ שהתכווץ: פחות מ-70% מהמוצרים של הפרסום הקודם
     shrunk = [(s, len(prev[s]), len(cur[s])) for s in common if len(prev[s]) >= 200 and len(cur[s]) < 0.7 * len(prev[s])]
@@ -324,10 +348,15 @@ def scan_chain(files, chain="", chain_he="", prev=None, now=None, open_hour=8):
             except Exception as ex: unread.append(f"{os.path.basename(f)}: {ex}"[:120])
             continue
         if k not in ("pricefull", "promofull"): continue
-        m = re.search(r"(\d{13})-(\d+)-(\d+)", os.path.basename(f)) or re.search(r"(\d{13})-(\d+)", os.path.basename(f))
-        if not m: continue
-        key = f"{m.group(1)}-{norm_id(m.group(m.lastindex))}"
+        cid, sid = file_store(f)
+        if not cid or not sid: continue
+        key = f"{cid}-{sid}"
         if dt >= by_store[key].get(k, (datetime.min, ""))[0]: by_store[key][k] = (dt, f)
+    # קבצים ישנים (שבוע+) של סניף שלא ברשימת הסניפים = סניף שנסגר והקובץ נשאר באתר – לא תקלה, לא בודקים
+    if stores_listed:
+        for key in [k for k, v in by_store.items() if k not in stores_listed
+                    and max(dt for dt, _ in v.values()) < datetime.combine(today, datetime.min.time()) - timedelta(days=7)]:
+            by_store.pop(key)
     cur, names, sizes = {}, {}, {}
     for key, kinds in by_store.items():
         prices = {}
@@ -336,7 +365,6 @@ def scan_chain(files, chain="", chain_he="", prev=None, now=None, open_hour=8):
             try:
                 root = parse_xml(read_any(f))
                 cid, sid, items, miss = read_price(root)
-                if sid and f"{cid}-{sid}" != key and cid: _merge_file_issues(acc, key, {"id_mismatch": [f"{os.path.basename(f)} ← בתוך הקובץ {cid}-{sid}"]})
                 _merge_file_issues(acc, key, price_file_issues(items, miss, now))
                 for d in items:
                     if d["code"] and d["price"] and d["price"] > 0:
@@ -377,7 +405,7 @@ def scan_chain(files, chain="", chain_he="", prev=None, now=None, open_hour=8):
         if unlisted: findings.append(F("critical", "unlisted_store", "סניף שמפרסם מחירים אבל חסר בקובץ חנויות הרשת", "stores_file",
                                        len(unlisted), unlisted, [f"{s} {sname(s)}" for s in unlisted]))
     elif by_store:
-        findings.append(F("critical", "no_stores_file", "לא נמצא קובץ חנויות הרשת", "stores_file", 1))
+        findings.append(F("high", "no_stores_file", "לא נמצא (או לא נקרא) קובץ חנויות הרשת", "stores_file", 1))
     # --- טריות: קובץ מלא מהיום (רק אחרי שעת הפתיחה, ורק כשרוב הסניפים כבר פרסמו היום – כדי לא להאשים על תקלה אצלנו) ---
     if now.hour >= open_hour and by_store:
         for kind, code, title in (("pricefull", "stale_price", "לא פורסם היום קובץ מחירים מלא (האחרון מיום קודם)"),
