@@ -462,10 +462,14 @@ def generic_pick(name, cand):
     """לשם כללי (בלי מותג/גודל): האפשרות הראשונה שכל המילים שנכתבו מופיעות בה, והשם שלה מתחיל באותה מילה ("פסטה" → "פסטה ספגטי אסם")"""
     d = kdata.D; q = [kdata.stem(w) for w in kdata.toks(name) if not re.fullmatch(r"[\d.]+", w)]
     if not q or len(q) > 2: return None
+    w0 = next((w for w in kdata.toks(name) if not re.fullmatch(r"[\d.]+", w)), "")
+    hit = None
     for k in cand:
-        t = [kdata.stem(w) for w in kdata.toks(d.items[k][1])]
-        if t and t[0] == q[0] and set(q) <= set(t): return k
-    return None
+        raw = kdata.toks(d.items[k][1]); t = [kdata.stem(w) for w in raw]
+        if t and t[0] == q[0] and set(q) <= set(t):
+            if raw[0] == w0: return k                   # אותה מילה בדיוק קודם: "סוכר" → "סוכר לבן", לא "סוכריות מנטוס" (15/12)
+            hit = hit if hit is not None else k
+    return hit
 
 def common_first(name, c):
     """שם כללי קצר ("תירס שימורים", "סבון ידיים"): אם המועמד הראשון נמכר במעט סניפים לעומת מועמד אחר מאותו סוג – הנפוץ קודם.

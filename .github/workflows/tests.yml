@@ -3,7 +3,7 @@
 name: tests
 on:
   push:
-    paths: ["app.py", "kdata.py", "tests/**", "requirements.txt", ".github/workflows/tests.yml"]
+    paths: ["app.py", "kdata.py", "tests/**", "requirements.txt", ".github/workflows/tests.yml", "shkifut/**", "tools/collect.py"]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -18,7 +18,9 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
       - name: Syntax check (Python 3.11)
-        run: python -m py_compile app.py kdata.py tests/test_bot.py
+        run: python -m py_compile app.py kdata.py tests/test_bot.py shkifut/checks.py shkifut/report.py shkifut/bot.py tools/collect.py
+      - name: שומר שקיפות – בדיקות
+        run: python tests/test_shkifut.py
       - run: pip install -q -r requirements.txt
       - name: Price data (latest)
         env: { GH_TOKEN: "${{ github.token }}" }

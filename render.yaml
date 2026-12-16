@@ -18,3 +18,19 @@ services:
         sync: false
       - key: GROQ_API_KEY
         sync: false
+  # שומר שקיפות – בוט נפרד לרשתות (shkifut/bot.py)
+  - type: web
+    name: shkifut
+    runtime: python
+    plan: free
+    buildCommand: "echo ok"
+    startCommand: "python shkifut/bot.py"
+    envVars:
+      - key: SHKIFUT_TOKEN
+        sync: false
+      - key: SHKIFUT_ADMINS
+        sync: false
+      - key: USERS_REPO
+        sync: false
+      - key: USERS_TOKEN
+        sync: false

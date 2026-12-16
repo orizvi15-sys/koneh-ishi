@@ -531,6 +531,28 @@ def delta_main(chain, outdir):
     with gzip.open(out, "wt", encoding="utf-8") as f: json.dump(prev, f, ensure_ascii=False, separators=(",", ":"))
 
 
+def shkifut_scan(files, chain, outdir):
+    """שומר שקיפות (מוצר לרשתות): בדיקת תקינות הקבצים שהרשת פרסמה → shkifut-<CHAIN>.json.
+    לעולם לא מפיל את האיסוף של קונה אישי."""
+    if not files: return
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from shkifut import checks
+        prev = None
+        p = os.environ.get("PREV_CHAIN_FILE", "")
+        if p and os.path.exists(p):
+            try: prev = json.load(gzip.open(p, "rt", encoding="utf-8"))
+            except Exception as ex: print("shkifut: prev unreadable", ex)
+        t0 = time.time()
+        rep = checks.scan_chain(files, chain, CHAIN_HE.get(chain, chain), prev)
+        os.makedirs(outdir, exist_ok=True)
+        checks.save(rep, os.path.join(outdir, f"shkifut-{chain}.json"))
+        print(f"shkifut {chain}: {len(rep['findings'])} findings in {time.time() - t0:.0f}s "
+              f"({sum(1 for f in rep['findings'] if f['sev'] == 'critical')} critical)", flush=True)
+    except Exception as ex:
+        import traceback; traceback.print_exc(); print("shkifut scan failed:", ex)
+
+
 def main():
     if sys.argv[1] == "--delta":
         return delta_main(sys.argv[2], sys.argv[3])
@@ -563,6 +585,7 @@ def main():
         reason = f"רק {st['stores_with_prices']} מתוך {st['stores_listed']} סניפים קיבלו מחירים"
     write_status(outdir, chain, ok=bool(data["prices"]), reason=reason, files=len(files), seconds=round(time.time() - t0),
                  errors=(errs.msgs[-6:] if errs else []), **st)
+    shkifut_scan(files, chain, outdir)                 # שומר שקיפות – על אותם קבצים, בלי הורדה נוספת
     if not data["prices"]:
         print("no prices – not writing output"); sys.exit(0)
     carry_over(data, os.environ.get("PREV_CHAIN_FILE", ""))
