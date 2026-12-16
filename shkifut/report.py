@@ -21,7 +21,9 @@ def digest(rep, upload=False):
         L = ["🧾 <b>בדיקת קובץ לפני העלאה</b>"] + [f"📄 {e(x)}" for x in rep.get("files", [])]
     else:
         st = rep.get("stats", {})
-        L = [f"🛡️ <b>דוח פרסום יומי – {e(rep.get('he') or rep.get('chain'))}</b> · {e(rep.get('ts', '')[5:].replace('-', '/'))}"]
+        ts = rep.get("ts", "")                      # "2026-12-16 07:10" → "16/12 07:10" (היה "12/16" – 16/12)
+        when = f"{ts[8:10]}/{ts[5:7]} {ts[11:16]}" if len(ts) >= 16 else ts
+        L = [f"🛡️ <b>דוח פרסום יומי – {e(rep.get('he') or rep.get('chain'))}</b> · {e(when)}"]
         if st.get("price_files"):
             L.append(f"📂 {st.get('fresh_today', 0)}/{st['price_files']} סניפים פרסמו היום קובץ מחירים מלא"
                      + (f" · {st['stores_listed']} ברשימת הסניפים" if st.get("stores_listed") else ""))

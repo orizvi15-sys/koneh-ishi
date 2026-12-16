@@ -59,7 +59,8 @@ jobs:
           if [ "$EVENT" = "schedule" ] && [ $((10#$H % 4)) -ne 0 ] && [ -s "$PREV_CHAIN_FILE" ]; then
             echo "hourly delta update"; python tools/collect.py --delta ${{ matrix.chain }} out || true
           else
-            python tools/collect.py ${{ matrix.chain }} out || python tools/collect.py --status-only ${{ matrix.chain }} out
+            # 16/12: סופר ספיר נתקע 2.5 שעות בלי פלט ועיכב את כל העדכון – מגבלה של 45 דק' לרשת
+            timeout 45m python tools/collect.py ${{ matrix.chain }} out || python tools/collect.py --status-only ${{ matrix.chain }} out
           fi
       - name: Upload to release
         if: always()

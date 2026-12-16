@@ -307,7 +307,7 @@ def _():
     press(1, "sub:RAMI_LEVY"); assert bot.STATE["subs"]["1"] == ["RAMI_LEVY"]
     press(1, "report"); t = last()["text"]
     assert "רמי לוי" in t and "🔴" in t and "בלי קובץ מחירים" in t, t
-    press(1, "det:RAMI_LEVY:0"); assert "📜" in last()["text"] and "תקנה" in last()["text"], last()["text"]
+    press(1, "det:RAMI_LEVY:no_price_file"); assert "📜" in last()["text"] and "תקנה" in last()["text"], last()["text"]
     press(1, "fb:RAMI_LEVY:no_price_file:1")
     assert bot.STATE["feedback"][-1]["code"] == "no_price_file" and bot.STATE["feedback"][-1]["ok"]
     msg(900, "דיוק"); assert "no_price_file: 1/1" in last()["text"], last()["text"]
@@ -340,6 +340,19 @@ def _():
     assert len(al) == 1 and "בלי קובץ מחירים" in al[0]["text"], [x["text"][:60] for x in sent()]
     REP["ts"] = "2026-01-01 07:00"; bot.STATE["alerted"] = {}
     bot.tick(t0.replace(hour=12)); assert len([x for x in sent() if "תקלה קריטית" in x["text"]]) == 1   # דוח ישן – לא
+
+@test("בוט 16/12: כפתור 'פרטים' לפי קוד הממצא – גם אחרי שהדוח התעדכן; ממצא שתוקן → 'כנראה תוקן'; תאריך 16/12 ולא 12/16")
+def _():
+    global REP
+    REP = checks.scan_chain(chain_dir(stores=("001", "002"), listed=("001", "002", "005")), "RAMI_LEVY", "רמי לוי", None, NOW)
+    bot.OUT.clear(); bot.STATE["subs"]["5"] = ["RAMI_LEVY"]; press(5, "report")
+    t = last()["text"]; assert "16/12 09:00" in t, t
+    cb = last()["reply_markup"]["inline_keyboard"][0][0]["callback_data"]; assert cb == "det:RAMI_LEVY:no_price_file", cb
+    REP["findings"].insert(0, checks.F("high", "dup_diff", "כפילות", "every_item", 1))           # הדוח התעדכן – הסדר השתנה
+    press(5, cb); assert "בלי קובץ מחירים" in last()["text"] and "סניף 5" in last()["text"], last()["text"]
+    REP["findings"] = [f for f in REP["findings"] if f["code"] != "no_price_file"]
+    press(5, cb); assert "כנראה תוקן" in last()["text"]
+    assert "7290000000001-5 7290000000001-5" not in report.digest(checks.scan_chain(chain_dir(stores=("001",), listed=("001", "005")), now=NOW))
 
 @test("בוט: הודעה לא מוכרת / כפתור ישן / קובץ ענק – בלי קריסה")
 def _():

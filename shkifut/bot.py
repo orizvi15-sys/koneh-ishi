@@ -146,14 +146,17 @@ def send_digest(chat, chain, rep=None):
     txt = report.digest(rep)
     age = report_age_h(rep)
     if age > REPORT_MAX_AGE_H: txt += f"\n\n⚠️ הדוח מלפני {age:.0f} שעות – הסריקה האחרונה של הרשת לא הצליחה."
+    elif rep.get("ts", "")[:10] != il_now().strftime("%Y-%m-%d"):
+        txt += "\n\nℹ️ הדוח מהסריקה של אתמול – הסריקה של היום עוד לא הסתיימה."
     fs = rep.get("findings") or []
-    btn = [[(f"det:{chain}:{i}", f"{report.ICON[fs[i]['sev']]} פרטים {i + 1}") for i in range(j, min(j + 4, len(fs), 8))]
+    btn = [[(f"det:{chain}:{fs[i]['code']}", f"{report.ICON[fs[i]['sev']]} פרטים {i + 1}") for i in range(j, min(j + 4, len(fs), 8))]
            for j in range(0, min(len(fs), 8), 4)]
     send(chat, txt, btn or None)
 
 
 def send_upload_result(chat, rep):
     STATE["pending"][str(chat)] = rep                                  # לכפתורי "פרטים"
+    while len(STATE["pending"]) > 200: STATE["pending"].pop(next(iter(STATE["pending"])))
     fs = rep["findings"]
     btn = [[(f"udet:{i}", f"{report.ICON[fs[i]['sev']]} פרטים {i + 1}") for i in range(j, min(j + 4, len(fs), 8))]
            for j in range(0, min(len(fs), 8), 4)]
@@ -200,7 +203,14 @@ def on_button(chat, data):
         return
     if data.startswith("det:") or data.startswith("udet:"):
         if data.startswith("det:"):
-            _, c, i = data.split(":"); rep = get_report(c)
+            # לפי קוד הממצא ולא לפי מספר – הדוח מתעדכן כל כמה שעות, ומספר 3 של הבוקר הוא ממצא אחר בצהריים (16/12)
+            _, c, code = data.split(":")[:3]; rep = get_report(c)
+            fs = (rep or {}).get("findings") or []
+            if not code.isdigit():
+                idx = next((k for k, f in enumerate(fs) if f["code"] == code), None)
+                if idx is None: return send(chat, "הממצא הזה כבר לא מופיע בדוח העדכני – כנראה תוקן. 👍")
+                code = str(idx)
+            i = code
         else:
             c, i = "upload", data.split(":")[1]; rep = STATE["pending"].get(chat)
         if not rep: return send(chat, "הדוח כבר לא זמין – כתבו 'דוח'.")
@@ -272,7 +282,7 @@ def tick(now=None):
                and time.time() - STATE["alerted"].get(alert_key(c, f), 0) > 20 * 3600]
         if not new: continue
         for chat, cs in STATE["subs"].items():
-            if c in cs: send(chat, report.critical_alert(rep, new), [[(f"det:{c}:{rep['findings'].index(new[0])}", "פרטים")]])
+            if c in cs: send(chat, report.critical_alert(rep, new), [[(f"det:{c}:{new[0]['code']}", "פרטים")]])
         for f in new: STATE["alerted"][alert_key(c, f)] = time.time()
         sent = True
     for k in [k for k, t in STATE["alerted"].items() if time.time() - t > 7 * 86400]: STATE["alerted"].pop(k)

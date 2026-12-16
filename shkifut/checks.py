@@ -386,7 +386,10 @@ def scan_chain(files, chain="", chain_he="", prev=None, now=None, open_hour=8):
             except Exception as ex:
                 _merge_file_issues(acc, key, {"unreadable": [f"{os.path.basename(f)}: {str(ex)[:80]}"]})
     findings = _file_findings(acc)
-    sname = lambda s: (stores_listed.get(s) or {}).get("name") or (prev or {}).get("stores", {}).get(s, {}).get("name") or s
+    def sname(s):   # "סניף 685 קריית גת" – לא "7290027600007-685 7290027600007-685" (דוח אמיתי 16/12)
+        n = (stores_listed.get(s) or {}).get("name") or (((prev or {}).get("stores") or {}).get(s) or {}).get("name") or ""
+        sid = s.split("-")[-1]
+        return f"סניף {sid}" + (f" {n}" if n and n != s else "")
     # --- שלמות: כל סניף ברשימה → קובץ מחירים + קובץ מבצעים, ולהפך ---
     have_price = {s for s, k in by_store.items() if "pricefull" in k}
     have_promo = {s for s, k in by_store.items() if "promofull" in k}
@@ -406,11 +409,11 @@ def scan_chain(files, chain="", chain_he="", prev=None, now=None, open_hour=8):
         if orphan: findings.append(F("high", "no_stores_file", "קוד רשת שמפרסם מחירים בלי קובץ חנויות משלו", "stores_file",
                                      len(orphan), [], [f"קוד רשת {c}" for c in orphan]))
         if no_price: findings.append(F("critical", "no_price_file", "סניף ברשימת הסניפים – בלי קובץ מחירים מלא", "full_daily",
-                                       len(no_price), no_price, [f"{s} {sname(s)}" for s in no_price]))
+                                       len(no_price), no_price, [sname(s) for s in no_price]))
         if no_promo: findings.append(F("critical", "no_promo_file", "סניף עם קובץ מחירים – בלי קובץ מבצעים מלא", "full_daily",
-                                       len(no_promo), no_promo, [f"{s} {sname(s)}" for s in no_promo]))
+                                       len(no_promo), no_promo, [sname(s) for s in no_promo]))
         if unlisted: findings.append(F("critical", "unlisted_store", "סניף שמפרסם מחירים אבל חסר בקובץ חנויות הרשת", "stores_file",
-                                       len(unlisted), unlisted, [f"{s} {sname(s)}" for s in unlisted]))
+                                       len(unlisted), unlisted, [sname(s) for s in unlisted]))
     elif by_store:
         findings.append(F("high", "no_stores_file", "לא נמצא (או לא נקרא) קובץ חנויות הרשת", "stores_file", 1))
     # --- טריות: קובץ מלא מהיום (רק אחרי שעת הפתיחה, ורק כשרוב הסניפים כבר פרסמו היום – כדי לא להאשים על תקלה אצלנו) ---
@@ -422,7 +425,7 @@ def scan_chain(files, chain="", chain_he="", prev=None, now=None, open_hour=8):
             stale = sorted(s for s, dt in st.items() if dt.date() < today and dt != datetime.min)
             if stale and len(fresh) >= 0.5 * len(st):
                 findings.append(F("critical", code, title, "full_daily", len(stale), stale,
-                                  [f"{s} {sname(s)} – אחרון {st[s]:%d/%m %H:%M}" for s in stale]))
+                                  [f"{sname(s)} – אחרון {st[s]:%d/%m %H:%M}" for s in stale]))
     if unread:
         findings.append(F("critical", "unreadable", FILE_CHECKS["unreadable"][1], "structure", len(unread), [], unread))
     # --- השוואה לפרסום הקודם ---
