@@ -1,19 +1,20 @@
 """
-שומר שקיפות – בוט טלגרם לרשתות השיווק.
+שומר שקיפות – בוט טלגרם לרשתות השיווק: בדיקת קבצי שקיפות המחירים *לפני* שהם עולים לאתר.
 
-מה הוא עושה:
-  1. דוח בוקר (08:30): הודעה אחת לכל רשת – מה תקין ומה לא בקבצים שפורסמו היום, לפי חומרה.
-  2. התראה מיידית רק על תקלה קריטית (סניף/קובץ שלם חסר, מוצרים שנעלמו מכל הרשת) – לא יותר מפעם ב-20 שעות לאותה תקלה.
-  3. בדיקה לפני העלאה: שולחים לבוט את קובץ המחירים/המבצעים/החנויות – ומקבלים תוך דקה "תקין" או מה לתקן.
-  4. משוב: ✅/❌ על כל ממצא – כדי למדוד כמה מהממצאים נכונים באמת.
+המהות (אורי 16/12): האחראי על פרסום הקבצים ברשת שולח קודם את הקובץ לבוט, והבוט אומר אם הוא תקין.
+  1. שולחים קובץ PriceFull / PromoFull / Stores (xml, gz או zip).
+  2. הבוט בודק לפי התקנות ומשווה לפרסום האחרון של הסניף (מה שהרשת פרסמה, מתוך האיסוף של קונה אישי).
+  3. פסק דין: ✅ תקין | ⚠️ אפשר להעלות, כדאי לתקן | ⛔ לא להעלות – עם "פרטים" וקובץ תיקונים (CSV, נפתח באקסל).
+  4. "מאשר העלאה" – נרשם ביומן: מי, מתי, איזה קובץ (טביעת אצבע), מה נמצא. אישור למרות תקלה קריטית – רק אחרי שאלה נוספת.
+     היומן = הוכחה שהרשת בודקת את עצמה. בהמשך (שלב 2): אחרי האישור הבוט יעלה את הקובץ לאתר הפרסום בעצמו.
 
-הדוחות נבנים בתהליך האיסוף היומי של קונה אישי (tools/collect.py → shkifut-<CHAIN>.json ב-release data-latest).
+דוח בוקר והתראות על מה שכבר פורסם – כבויים כברירת מחדל (SHKIFUT_DAILY=1 מפעיל).
 
-משתני סביבה: SHKIFUT_TOKEN (חובה), PUBLIC_URL / RENDER_EXTERNAL_URL, SHKIFUT_ADMINS (מספרי צ'אט, מופרדים בפסיק),
-USERS_REPO + USERS_TOKEN (שמירת מנויים ומשוב ב-repo הפרטי, קובץ shkifut.json), DATA_REPO, DRY_RUN=1 לבדיקות.
+משתני סביבה: SHKIFUT_TOKEN (חובה), PUBLIC_URL / RENDER_EXTERNAL_URL, SHKIFUT_ADMINS (מספרי צ'אט, בפסיקים),
+USERS_REPO + USERS_TOKEN (שמירת היומן והמשוב ב-repo הפרטי, קובץ shkifut.json), DATA_REPO, DRY_RUN=1 לבדיקות.
 """
-import os, sys, json, time, gzip, base64, threading, urllib.request, urllib.error, traceback
-from datetime import datetime, timedelta
+import os, sys, json, time, gzip, base64, uuid, threading, urllib.request, urllib.error, traceback
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,21 +29,26 @@ DATA_REPO = os.environ.get("DATA_REPO", "orizvi15-sys/koneh-ishi")
 REL_URL = f"https://github.com/{DATA_REPO}/releases/download/data-latest/"
 USERS_REPO, USERS_TOKEN = os.environ.get("USERS_REPO", ""), os.environ.get("USERS_TOKEN", "")
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
-DIGEST_AT = (8, 30)              # דוח בוקר – אחרי הסריקה של 07:00 (שעון ישראל)
-ALERT_HOURS = (6, 22)            # התראות קריטיות רק בשעות האלה
-REPORT_MAX_AGE_H = 30            # דוח ישן מזה – לא שולחים התראות לפיו
-# הרשתות שנאספות ב-GitHub (אלה שבשרת הישראלי עוד לא נסרקות)
+DAILY = os.environ.get("SHKIFUT_DAILY") == "1"   # דוח בוקר + התראות על מה שפורסם – לא המהות כרגע
+DIGEST_AT = (8, 30)
+ALERT_HOURS = (6, 22)
+REPORT_MAX_AGE_H = 30
+MAX_FILE = 20 * 1024 * 1024                      # המגבלה של טלגרם לבוטים
+RECENT_MIN = 60                                  # קובץ מחירים שנשלח בשעה האחרונה – בסיס לבדיקת קובץ המבצעים
+# הרשתות שנאספות ב-GitHub (אלה שבשרת הישראלי עוד לא נסרקות – אפשר לבדוק להן קובץ, בלי השוואה לפרסום הקודם)
 CHAINS = {"SHUFERSAL": "שופרסל", "RAMI_LEVY": "רמי לוי", "YOHANANOF": "יוחננוף", "OSHER_AD": "אושר עד", "TIV_TAAM": "טיב טעם",
           "YAYNO_BITAN_AND_CARREFOUR": "קרפור", "KESHET": "קשת טעמים", "BAREKET": "ברקת", "CITY_MARKET_SHOPS": "סיטי מרקט",
           "KING_STORE": "קינג סטור", "POLIZER": "פוליצר", "SALACH_DABACH": "סאלח דבאח", "SHEFA_BARCART_ASHEM": "שפע ברכת השם",
           "SHUK_AHIR": "שוק העיר", "STOP_MARKET": "סטופ מרקט", "SUPER_YUDA": "סופר יודה", "SUPER_SAPIR": "סופר ספיר",
           "FRESH_MARKET_AND_SUPER_DOSH": "פרש מרקט", "ZOL_VEBEGADOL": "זול ובגדול", "WOLT": "וולט מרקט", "DOR_ALON": "דור אלון",
-          "YELLOW": "יילו", "CITY_MARKET_KIRYATGAT": "סיטי מרקט קריית גת"}
+          "YELLOW": "יילו", "CITY_MARKET_KIRYATGAT": "סיטי מרקט קריית גת", "OTHER": "רשת אחרת"}
 
-STATE = {"subs": {}, "alerted": {}, "feedback": [], "digest_day": "", "pending": {}}
-OUT = []                         # DRY_RUN: הודעות שנשלחו
+# נשמר: chain_of (רשת לכל צ'אט), approvals (יומן אישורים), feedback, subs/alerted/digest_day (דוח בוקר – אם מופעל)
+STATE = {"chain_of": {}, "approvals": [], "feedback": [], "subs": {}, "alerted": {}, "digest_day": ""}
+RUN = {"checks": {}, "recent": {}, "waiting": {}}   # לא נשמר: בדיקות אחרונות (לכפתורים), מחירים אחרונים, קובץ שמחכה לבחירת רשת
+OUT = []                                            # DRY_RUN: מה שנשלח
 _lock = threading.RLock()
-_cache = {}                      # url → (זמן, תוכן)
+_cache = {}
 
 
 def il_now():
@@ -67,6 +73,19 @@ def send(chat, text, buttons=None):
     return tg("sendMessage", p)
 
 
+def send_file(chat, name, data, caption=""):
+    if DRY_RUN:
+        OUT.append({"method": "sendDocument", "chat_id": chat, "name": name, "bytes": data, "caption": caption}); return
+    b = uuid.uuid4().hex
+    parts = [f'--{b}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat}\r\n'.encode(),
+             f'--{b}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n{caption}\r\n'.encode(),
+             f'--{b}\r\nContent-Disposition: form-data; name="document"; filename="{name}"\r\nContent-Type: text/csv\r\n\r\n'.encode(),
+             data, f"\r\n--{b}--\r\n".encode()]
+    req = urllib.request.Request(f"{TG}/sendDocument", data=b"".join(parts), headers={"Content-Type": f"multipart/form-data; boundary={b}"})
+    try: urllib.request.urlopen(req, timeout=60)
+    except Exception as ex: print("sendDocument", ex)
+
+
 # ---------- זיכרון (repo פרטי) ----------
 def _gh(method, body=None):
     req = urllib.request.Request(f"https://api.github.com/repos/{USERS_REPO}/contents/shkifut.json", method=method,
@@ -89,12 +108,20 @@ def save_state():
     if DRY_RUN or not (USERS_REPO and USERS_TOKEN): return
     with _lock:
         STATE["feedback"] = STATE["feedback"][-2000:]
-        body = {k: v for k, v in STATE.items() if not k.startswith("_") and k != "pending"}
-        try:
-            r = _gh("PUT", {"message": "שומר שקיפות – עדכון מנויים/משוב", "sha": STATE.get("_sha"),
-                            "content": base64.b64encode(json.dumps(body, ensure_ascii=False).encode()).decode()})
-            STATE["_sha"] = r["content"]["sha"]
-        except Exception as ex: print("save_state", ex)
+        STATE["approvals"] = STATE["approvals"][-5000:]
+        body = {k: v for k, v in STATE.items() if not k.startswith("_")}
+        for attempt in (1, 2):
+            try:
+                r = _gh("PUT", {"message": "שומר שקיפות – יומן/משוב", "sha": STATE.get("_sha"),
+                                "content": base64.b64encode(json.dumps(body, ensure_ascii=False).encode()).decode()})
+                STATE["_sha"] = r["content"]["sha"]; return
+            except urllib.error.HTTPError as ex:
+                if ex.code == 409 and attempt == 1:                 # מישהו שמר בינתיים – לוקחים sha חדש ומנסים שוב
+                    try: STATE["_sha"] = _gh("GET")["sha"]
+                    except Exception: pass
+                    continue
+                print("save_state", ex); return
+            except Exception as ex: print("save_state", ex); return
 
 
 # ---------- נתונים ----------
@@ -107,16 +134,17 @@ def fetch(url, ttl=600):
     return data
 
 
+def get_baseline(chain):
+    if chain in (None, "OTHER"): return None
+    try: return json.loads(gzip.decompress(fetch(REL_URL + f"chain-{chain}.json.gz", ttl=3600)))
+    except Exception as ex:
+        print("baseline", chain, ex); return None
+
+
 def get_report(chain):
     try: return json.loads(fetch(REL_URL + f"shkifut-{chain}.json"))
     except Exception as ex:
         print("report", chain, ex); return None
-
-
-def get_baseline(chain):
-    try: return json.loads(gzip.decompress(fetch(REL_URL + f"chain-{chain}.json.gz", ttl=3600)))
-    except Exception as ex:
-        print("baseline", chain, ex); return None
 
 
 def report_age_h(rep):
@@ -126,41 +154,97 @@ def report_age_h(rep):
 
 # ---------- הודעות ----------
 WELCOME = ("🛡️ <b>שומר שקיפות</b>\n"
-           "עוזר לרשת לפרסם כל יום קבצי שקיפות מחירים תקינים – ולתפוס תקלה לפני שהרשות להגנת הצרכן תופסת אותה.\n\n"
-           "• <b>דוח בוקר</b> ב-08:30 – הודעה אחת: מה תקין ומה לא בקבצים של היום.\n"
-           "• <b>התראה מיידית</b> רק על תקלה קריטית (סניף או קובץ שלם חסר, מוצרים שנעלמו מכל הרשת).\n"
-           "• <b>בדיקה לפני העלאה</b> – שלחו לי קובץ PriceFull / PromoFull / Stores ואגיד אם הוא תקין.\n\n"
-           "בחרו את הרשת שלכם:")
+           "בודק את קבצי שקיפות המחירים <b>לפני</b> שהם עולים לאתר – כדי שתקלה לא תגיע לרשות להגנת הצרכן.\n\n"
+           "<b>איך זה עובד:</b>\n"
+           "1️⃣ שלחו לי קובץ PriceFull / PromoFull / Stores (xml, gz או zip)\n"
+           "2️⃣ תוך דקה: ✅ תקין · ⚠️ כדאי לתקן · ⛔ לא להעלות – עם פירוט וקובץ תיקונים לאקסל\n"
+           "3️⃣ לוחצים \"מאשר העלאה\" – והאישור נרשם ביומן (מי, מתי, איזה קובץ)\n\n"
+           "הבוט משווה כל קובץ לפרסום האחרון של אותו סניף – ותופס מוצרים שנשמטו, סניפים שנעלמו וקפיצות מחיר.\n\n"
+           "<b>לאיזו רשת הקבצים?</b>")
+HELP = ("שלחו לי קובץ מחירים / מבצעים / חנויות ואבדוק אותו לפני ההעלאה.\n"
+        "• <b>רשת</b> – להחליף רשת\n• <b>יומן</b> – האישורים האחרונים\n• <b>עזרה</b> – ההסבר")
+VERDICT = {"ok": "✅ <b>תקין – אפשר להעלות</b>", "warn": "⚠️ <b>אפשר להעלות, אבל כדאי לתקן</b>",
+           "block": "⛔ <b>לא להעלות</b> – יש תקלה מהסוג שעליו מוטלים עיצומים"}
 
 
-def chain_buttons(chat):
-    mine = set(STATE["subs"].get(str(chat), []))
-    items = [(f"sub:{c}", ("✅ " if c in mine else "") + he) for c, he in sorted(CHAINS.items(), key=lambda kv: kv[1])]
-    return [items[i:i + 3] for i in range(0, len(items), 3)] + [[("report", "📊 דוח עכשיו")]]
+def chain_buttons(prefix="chain"):
+    items = [(f"{prefix}:{c}", he) for c, he in sorted(CHAINS.items(), key=lambda kv: (kv[0] == "OTHER", kv[1]))]
+    return [items[i:i + 3] for i in range(0, len(items), 3)]
 
 
-def send_digest(chat, chain, rep=None):
-    rep = rep or get_report(chain)
-    if not rep:
-        send(chat, f"עדיין אין דוח ל{CHAINS.get(chain, chain)} – הוא נבנה בסריקה הקרובה (כל 4 שעות)."); return
-    txt = report.digest(rep)
-    age = report_age_h(rep)
-    if age > REPORT_MAX_AGE_H: txt += f"\n\n⚠️ הדוח מלפני {age:.0f} שעות – הסריקה האחרונה של הרשת לא הצליחה."
-    elif rep.get("ts", "")[:10] != il_now().strftime("%Y-%m-%d"):
-        txt += "\n\nℹ️ הדוח מהסריקה של אתמול – הסריקה של היום עוד לא הסתיימה."
-    fs = rep.get("findings") or []
-    btn = [[(f"det:{chain}:{fs[i]['code']}", f"{report.ICON[fs[i]['sev']]} פרטים {i + 1}") for i in range(j, min(j + 4, len(fs), 8))]
-           for j in range(0, min(len(fs), 8), 4)]
-    send(chat, txt, btn or None)
+def chain_he(chat):
+    return CHAINS.get(STATE["chain_of"].get(chat, ""), "")
 
 
-def send_upload_result(chat, rep):
-    STATE["pending"][str(chat)] = rep                                  # לכפתורי "פרטים"
-    while len(STATE["pending"]) > 200: STATE["pending"].pop(next(iter(STATE["pending"])))
-    fs = rep["findings"]
-    btn = [[(f"udet:{i}", f"{report.ICON[fs[i]['sev']]} פרטים {i + 1}") for i in range(j, min(j + 4, len(fs), 8))]
-           for j in range(0, min(len(fs), 8), 4)]
-    send(chat, report.digest(rep, upload=True), btn or None)
+# ---------- בדיקת קובץ ----------
+def on_file(chat, doc, who=""):
+    size = doc.get("file_size") or 0
+    if size > MAX_FILE: return send(chat, "הקובץ גדול מ-20MB (המגבלה של טלגרם). שלחו אותו דחוס (gz או zip) – זה מקטין פי 10 בערך.")
+    if not STATE["chain_of"].get(chat):                               # עוד לא בחרו רשת – שומרים את הקובץ ושואלים
+        RUN["waiting"][chat] = (doc, who)
+        return send(chat, "לפני שאבדוק – <b>לאיזו רשת הקובץ?</b> (כדי שאשווה לפרסום האחרון שלה)", chain_buttons())
+    send(chat, "🔎 בודק את הקובץ…")
+    try:
+        data = doc["_bytes"] if DRY_RUN else _download(doc["file_id"])
+        chain = STATE["chain_of"][chat]
+        base = get_baseline(chain)
+        rec = RUN["recent"].get(chat)
+        known = rec["prices"] if rec and time.time() - rec["t"] < RECENT_MIN * 60 else None
+        rep = checks.check_upload([(doc.get("file_name") or "file.xml", data)], base, known_prices=known)
+        if rep.get("prices"): RUN["recent"][chat] = {"t": time.time(), "prices": rep["prices"]}
+        if not base: rep["files"].append("(בלי השוואה לפרסום הקודם – אין לי נתונים על הרשת הזו)")
+        rep.update(chain=chain, who=who, name=doc.get("file_name") or "file.xml")
+        cid = uuid.uuid4().hex[:8]
+        with _lock:
+            RUN["checks"][cid] = rep
+            while len(RUN["checks"]) > 300: RUN["checks"].pop(next(iter(RUN["checks"])))
+        fs = rep["findings"]
+        txt = VERDICT[rep["verdict"]] + "\n\n" + report.digest(rep, upload=True).split("\n", 1)[1] if fs else \
+            VERDICT["ok"] + "\n" + "\n".join(f"📄 {report.e(x)}" for x in rep["files"])
+        btn = [[(f"ok:{cid}", "✅ מאשר העלאה")]]
+        if fs:
+            btn[0].append((f"csv:{cid}", "📄 קובץ תיקונים"))
+            btn += [[(f"udet:{cid}:{i}", f"{report.ICON[fs[i]['sev']]} פרטים {i + 1}") for i in range(j, min(j + 4, len(fs), 8))]
+                    for j in range(0, min(len(fs), 8), 4)]
+        send(chat, txt, btn)
+    except Exception as ex:
+        traceback.print_exc(); send(chat, f"לא הצלחתי לבדוק את הקובץ ({type(ex).__name__}). נסו שוב, או שלחו אותו דחוס.")
+
+
+def _download(file_id):
+    fp = tg("getFile", {"file_id": file_id})["result"]["file_path"]
+    return urllib.request.urlopen(f"https://api.telegram.org/file/bot{TOKEN}/{fp}", timeout=60).read()
+
+
+def approve(chat, cid, force=False):
+    rep = RUN["checks"].get(cid)
+    if not rep: return send(chat, "הבדיקה הזו כבר לא זמינה (השרת התחיל מחדש). שלחו את הקובץ שוב.")
+    if rep["verdict"] == "block" and not force:
+        return send(chat, "⛔ <b>בקובץ יש תקלה קריטית.</b>\nאם תעלו אותו כך – זה בדיוק סוג התקלה שעליו מוטלים עיצומים.\n"
+                          "בטוחים שרוצים לאשר?", [[(f"force:{cid}", "כן, מאשר בכל זאת"), (f"csv:{cid}", "📄 קובץ תיקונים")]])
+    if rep.get("approved"): return send(chat, f"כבר אושר ב-{rep['approved']}.")
+    rep["approved"] = il_now().strftime("%d/%m %H:%M")
+    entry = {"t": int(time.time()), "chat": chat, "who": rep.get("who", ""), "chain": rep.get("chain", ""), "file": rep.get("name", ""),
+             "sha": next(iter(rep.get("sha", {}).values()), ""), "verdict": rep["verdict"], "forced": bool(force),
+             "n": {s: sum(1 for f in rep["findings"] if f["sev"] == s) for s in ("critical", "high", "low")}}
+    with _lock: STATE["approvals"].append(entry)
+    save_state()
+    send(chat, f"📝 <b>נרשם ביומן:</b> {report.e(entry['file'])} אושר להעלאה ע\"י {report.e(entry['who'] or 'האחראי')} ב-{rep['approved']}"
+               + (" – <b>למרות תקלה קריטית</b>" if force else "") + ".\n"
+               "<i>בשלב הבא: אחרי האישור הבוט יעלה את הקובץ לאתר הפרסום בעצמו.</i>")
+
+
+def log_text(chat):
+    ch = STATE["chain_of"].get(chat)
+    rows = [a for a in STATE["approvals"] if a["chat"] == chat or (ch and a["chain"] == ch and chat in ADMINS)][-10:]
+    if not rows: return "היומן ריק – עוד לא אושר אף קובץ."
+    icon = {"ok": "✅", "warn": "⚠️", "block": "⛔"}
+    L = [f"📒 <b>יומן אישורים – {report.e(chain_he(chat))}</b> (10 אחרונים)"]
+    for a in reversed(rows):
+        t = datetime.fromtimestamp(a["t"], checks.IL).strftime("%d/%m %H:%M")
+        L.append(f"{icon.get(a['verdict'], '•')} {t} · {report.e(a['file'][:40])} · {report.e(a['who'] or '?')}"
+                 + (" · <b>אושר למרות תקלה קריטית</b>" if a.get("forced") else "") + f" · <code>{a['sha'][:8]}</code>")
+    return "\n".join(L)
 
 
 # ---------- טיפול בעדכונים ----------
@@ -168,79 +252,60 @@ def handle(upd):
     if "callback_query" in upd:
         q = upd["callback_query"]; chat = str(q["message"]["chat"]["id"]); data = q.get("data", "")
         tg("answerCallbackQuery", {"callback_query_id": q["id"]})
-        return on_button(chat, data)
+        return on_button(chat, data, _who(q.get("from") or {}))
     m = upd.get("message") or {}
     if not m: return
-    chat = str(m["chat"]["id"])
-    if m.get("document"): return on_file(chat, m["document"])
+    chat = str(m["chat"]["id"]); who = _who(m.get("from") or {})
+    if m.get("document"): return on_file(chat, m["document"], who)
+    if m.get("photo"): return send(chat, "צריך את הקובץ עצמו (XML / gz / zip), לא צילום מסך 🙂 – שלחו אותו כ\"קובץ\".")
     t = (m.get("text") or "").strip()
-    if t in ("/start", "התחל", "היי", "שלום") or t.startswith("/start"):
-        return send(chat, WELCOME, chain_buttons(chat))
-    if t in ("/report", "דוח", "דוח עכשיו"):
-        return on_button(chat, "report")
-    if t in ("/chains", "רשתות", "רשת"):
-        return send(chat, "בחרו רשת (אפשר כמה):", chain_buttons(chat))
-    if t in ("/dyuk", "דיוק") and chat in ADMINS:
-        return send(chat, accuracy_text())
-    send(chat, "אפשר:\n• לשלוח לי קובץ מחירים/מבצעים/חנויות – אבדוק אותו לפני שהוא עולה\n• לכתוב <b>דוח</b> – דוח עדכני\n"
-               "• לכתוב <b>רשתות</b> – לבחור רשת", [[("report", "📊 דוח עכשיו"), ("chains", "🏪 רשתות")]])
+    if t.startswith("/start") or t in ("היי", "שלום", "התחל"): return send(chat, WELCOME, chain_buttons())
+    if t in ("/chain", "רשת", "רשתות", "/chains"): return send(chat, "לאיזו רשת הקבצים?", chain_buttons())
+    if t in ("/log", "יומן"): return send(chat, log_text(chat))
+    if t in ("/help", "עזרה", "?"): return send(chat, WELCOME if not chain_he(chat) else HELP)
+    if t in ("/dyuk", "דיוק") and chat in ADMINS: return send(chat, accuracy_text())
+    if DAILY and t in ("/report", "דוח"): return on_button(chat, "report", who)
+    send(chat, HELP + (f"\n\nרשת: <b>{report.e(chain_he(chat))}</b>" if chain_he(chat) else ""))
 
 
-def on_button(chat, data):
-    subs = STATE["subs"].setdefault(chat, [])
-    if data.startswith("sub:"):
-        c = data[4:]
+def _who(u):
+    return " ".join(x for x in (u.get("first_name"), u.get("last_name")) if x) or u.get("username") or ""
+
+
+def on_button(chat, data, who=""):
+    if data.startswith("chain:"):
+        c = data.split(":", 1)[1]
         if c not in CHAINS: return
-        if c in subs: subs.remove(c); send(chat, f"הסרתי את {CHAINS[c]}.")
-        else:
-            subs.append(c); send(chat, f"✅ {CHAINS[c]} – תקבלו דוח בוקר ב-08:30, והתראה מיידית רק על תקלה קריטית.",
-                                 [[("report", "📊 דוח עכשיו")]])
-        save_state(); return
-    if data == "chains": return send(chat, "בחרו רשת:", chain_buttons(chat))
-    if data == "report":
-        if not subs: return send(chat, "קודם בחרו רשת:", chain_buttons(chat))
-        for c in subs: send_digest(chat, c)
+        STATE["chain_of"][chat] = c; save_state()
+        w = RUN["waiting"].pop(chat, None)
+        send(chat, f"✅ רשת: <b>{CHAINS[c]}</b>." + ("" if w else " עכשיו שלחו לי קובץ לבדיקה."))
+        if w: on_file(chat, *w)
         return
-    if data.startswith("det:") or data.startswith("udet:"):
-        if data.startswith("det:"):
-            # לפי קוד הממצא ולא לפי מספר – הדוח מתעדכן כל כמה שעות, ומספר 3 של הבוקר הוא ממצא אחר בצהריים (16/12)
-            _, c, code = data.split(":")[:3]; rep = get_report(c)
-            fs = (rep or {}).get("findings") or []
-            if not code.isdigit():
-                idx = next((k for k, f in enumerate(fs) if f["code"] == code), None)
-                if idx is None: return send(chat, "הממצא הזה כבר לא מופיע בדוח העדכני – כנראה תוקן. 👍")
-                code = str(idx)
-            i = code
-        else:
-            c, i = "upload", data.split(":")[1]; rep = STATE["pending"].get(chat)
-        if not rep: return send(chat, "הדוח כבר לא זמין – כתבו 'דוח'.")
-        i = int(i); fs = rep.get("findings") or []
-        code = fs[i]["code"] if i < len(fs) else "?"
-        return send(chat, report.details(rep, i), [[(f"fb:{c}:{code}:1", "✅ נכון"), (f"fb:{c}:{code}:0", "❌ לא נכון / לא רלוונטי")]])
-    if data.startswith("fb:"):
-        _, c, code, ok = data.split(":")
+    kind, _, rest = data.partition(":")
+    if kind == "ok": return approve(chat, rest)
+    if kind == "force": return approve(chat, rest, force=True)
+    if kind == "csv":
+        rep = RUN["checks"].get(rest)
+        if not rep: return send(chat, "הבדיקה כבר לא זמינה – שלחו את הקובץ שוב.")
+        base = os.path.splitext(os.path.basename(rep.get("name", "file")))[0][:40]
+        return send_file(chat, f"תיקונים-{base}.csv", checks.findings_csv(rep), "כל השורות שצריך לבדוק – נפתח באקסל")
+    if kind == "udet":
+        cid, _, i = rest.partition(":")
+        rep = RUN["checks"].get(cid)
+        if not rep: return send(chat, "הבדיקה כבר לא זמינה – שלחו את הקובץ שוב.")
+        fs = rep["findings"]; i = int(i) if i.isdigit() else 99
+        if i >= len(fs): return send(chat, "לא מצאתי את הממצא הזה.")
+        code = fs[i]["code"]; c = rep.get("chain", "")
+        d = report.details({"findings": [dict(fs[i], ex=fs[i]["ex"][:15])]}, 0)
+        if len(fs[i]["ex"]) > 15: d += f"\n\n…ועוד {len(fs[i]['ex']) - 15:,} – בקובץ התיקונים"
+        return send(chat, d, [[(f"fb:{c}:{code}:1", "✅ נכון"), (f"fb:{c}:{code}:0", "❌ לא נכון")]])
+    if kind == "fb":
+        c, code, ok = (rest.split(":") + ["", "", ""])[:3]
         with _lock: STATE["feedback"].append({"t": int(time.time()), "chat": chat, "chain": c, "code": code, "ok": ok == "1"})
         save_state()
         return send(chat, "תודה! ככה הבוט לומד מה באמת תקלה אצלכם." if ok == "1" else
                     "תודה – רשמתי. אם תכתבו במשפט למה זה לא נכון, זה יעזור לדייק את הבדיקה.")
-
-
-def on_file(chat, doc):
-    size = doc.get("file_size") or 0
-    if size > 20 * 1024 * 1024: return send(chat, "הקובץ גדול מ-20MB (המגבלה של טלגרם). אפשר לשלוח אותו דחוס (gz/zip).")
-    send(chat, "🔎 בודק את הקובץ…")
-    try:
-        if DRY_RUN: data = doc["_bytes"]
-        else:
-            fp = tg("getFile", {"file_id": doc["file_id"]})["result"]["file_path"]
-            data = urllib.request.urlopen(f"https://api.telegram.org/file/bot{TOKEN}/{fp}", timeout=60).read()
-        subs = STATE["subs"].get(chat, [])
-        base = get_baseline(subs[0]) if len(subs) == 1 else None
-        rep = checks.check_upload([(doc.get("file_name", "file.xml"), data)], base)
-        if not base: rep["files"].append("(בלי השוואה לפרסום הקודם – בחרו רשת אחת כדי שאשווה)")
-        send_upload_result(chat, rep)
-    except Exception as ex:
-        traceback.print_exc(); send(chat, f"לא הצלחתי לבדוק את הקובץ ({type(ex).__name__}). נסו שוב או שלחו אותו דחוס.")
+    if DAILY and kind in ("report", "det"): return daily_button(chat, kind, rest)
 
 
 def accuracy_text():
@@ -251,42 +316,53 @@ def accuracy_text():
     L = [f"🎯 <b>דיוק לפי משוב</b> ({len(fb)} תשובות)"]
     for code, v in sorted(by.items(), key=lambda kv: -len(kv[1])):
         L.append(f"• {code}: {sum(v)}/{len(v)} נכונים ({100 * sum(v) // len(v)}%)")
+    n = len(STATE["approvals"]); f = sum(1 for a in STATE["approvals"] if a.get("forced"))
+    L.append(f"\n📒 {n} אישורי העלאה, מתוכם {f} למרות תקלה קריטית")
     return "\n".join(L)
 
 
-# ---------- תזמון ----------
+# ---------- דוח בוקר על מה שכבר פורסם (כבוי כברירת מחדל) ----------
+def daily_button(chat, kind, rest):
+    c = STATE["chain_of"].get(chat)
+    if not c or c == "OTHER": return send(chat, "קודם בחרו רשת:", chain_buttons())
+    rep = get_report(c)
+    if not rep: return send(chat, "עדיין אין דוח לרשת הזו.")
+    if kind == "report":
+        return send(chat, report.digest(rep), [[(f"det:{f['code']}", f"{report.ICON[f['sev']]} פרטים {i + 1}")
+                                                 for i, f in enumerate(rep.get("findings", [])[:4])]] or None)
+    idx = next((k for k, f in enumerate(rep.get("findings") or []) if f["code"] == rest), None)
+    if idx is None: return send(chat, "הממצא הזה כבר לא מופיע בדוח העדכני – כנראה תוקן. 👍")
+    send(chat, report.details(rep, idx))
+
+
 def alert_key(chain, f):
     return f"{chain}|{f['code']}|{','.join(sorted(f['stores'])[:20])}"
 
 
 def tick(now=None):
-    """נקרא כל כמה דקות: דוח בוקר פעם ביום + התראות קריטיות חדשות"""
+    if not DAILY: return
     now = now or il_now()
-    chains = sorted({c for v in STATE["subs"].values() for c in v})
+    chains = sorted({c for c in STATE["chain_of"].values() if c != "OTHER"})
     if not chains: return
     reps = {c: get_report(c) for c in chains}
     day = now.strftime("%Y-%m-%d")
     if (now.hour, now.minute) >= DIGEST_AT and STATE.get("digest_day") != day and now.hour < 12:
         STATE["digest_day"] = day
-        for chat, cs in STATE["subs"].items():
-            for c in cs: send_digest(chat, c, reps.get(c))
-        for c, rep in reps.items():                                   # מה שהיה בדוח הבוקר – לא שולחים שוב כהתראה
+        for chat, c in STATE["chain_of"].items():
+            if reps.get(c): send(chat, report.digest(reps[c]))
+        for c, rep in reps.items():
             for f in (rep or {}).get("findings", []):
                 if f["sev"] == "critical": STATE["alerted"][alert_key(c, f)] = time.time()
         save_state(); return
     if not (ALERT_HOURS[0] <= now.hour < ALERT_HOURS[1]): return
-    sent = False
     for c, rep in reps.items():
         if not rep or report_age_h(rep) > 6: continue
-        new = [f for f in rep.get("findings", []) if f["sev"] == "critical"
-               and time.time() - STATE["alerted"].get(alert_key(c, f), 0) > 20 * 3600]
+        new = [f for f in rep.get("findings", []) if f["sev"] == "critical" and time.time() - STATE["alerted"].get(alert_key(c, f), 0) > 20 * 3600]
         if not new: continue
-        for chat, cs in STATE["subs"].items():
-            if c in cs: send(chat, report.critical_alert(rep, new), [[(f"det:{c}:{new[0]['code']}", "פרטים")]])
+        for chat, cc in STATE["chain_of"].items():
+            if cc == c: send(chat, report.critical_alert(rep, new))
         for f in new: STATE["alerted"][alert_key(c, f)] = time.time()
-        sent = True
-    for k in [k for k, t in STATE["alerted"].items() if time.time() - t > 7 * 86400]: STATE["alerted"].pop(k)
-    if sent: save_state()
+        save_state()
 
 
 def _loop():
@@ -325,7 +401,7 @@ def main():
     if not TOKEN: sys.exit("חסר SHKIFUT_TOKEN")
     load_state()
     if PUBLIC_URL: print("webhook", tg("setWebhook", {"url": PUBLIC_URL.rstrip("/") + "/tg", "allowed_updates": ["message", "callback_query"]}))
-    threading.Thread(target=_loop, daemon=True).start()
+    if DAILY: threading.Thread(target=_loop, daemon=True).start()
     port = int(os.environ.get("PORT", "10000"))
     print("שומר שקיפות מאזין על", port)
     ThreadingHTTPServer(("", port), H).serve_forever()

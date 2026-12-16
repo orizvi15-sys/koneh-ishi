@@ -443,13 +443,27 @@ def scan_chain(files, chain="", chain_he="", prev=None, now=None, open_hour=8):
 
 
 # ---------- בדיקת קובץ לפני העלאה ----------
-def check_upload(blobs, baseline=None, now=None):
+_ex_lock = __import__("threading").Lock()
+
+def check_upload(blobs, baseline=None, now=None, known_prices=None, max_ex=500):
     """blobs: [(שם קובץ, bytes)]. baseline: קובץ chain-*.json.gz של הרשת (dict) – להשוואה לפרסום האחרון.
-    → (דוח, תיאור הקבצים)"""
+    known_prices: {סניף: {ברקוד: מחיר}} מקובץ מחירים שנשלח קודם (כדי לבדוק קובץ מבצעים מול המחירים של היום).
+    max_ex: כמה שורות לשמור לכל ממצא – בבדיקה לפני העלאה רוצים את *כל* השורות לתיקון (קובץ CSV).
+    → דוח: findings, files, verdict (ok/warn/block), prices (מה שנקרא – לקובץ הבא), sha (טביעת אצבע לכל קובץ)"""
+    global MAX_EX
+    with _ex_lock:
+        old, MAX_EX = MAX_EX, max_ex
+        try: return _check_upload(blobs, baseline, now, known_prices)
+        finally: MAX_EX = old
+
+
+def _check_upload(blobs, baseline, now, known_prices):
+    import hashlib
     now = now or datetime.now(IL).replace(tzinfo=None)
     acc, findings, desc = {}, [], []
     cur, names, stores_up = {}, {}, {}
     prices_by_store = {}
+    sha = {name: hashlib.sha256(data).hexdigest()[:16] for name, data in blobs}
     for name, data in blobs:
         try:
             if data[:2] == b"\x1f\x8b": data = gzip.decompress(data)
@@ -475,7 +489,7 @@ def check_upload(blobs, baseline=None, now=None):
         elif k in ("promofull", "promo"):
             cid, sid, promos = read_promos(root)
             key = f"{cid}-{sid}"
-            pr = prices_by_store.get(key) or ((baseline or {}).get("prices") or {}).get(key) or {}
+            pr = prices_by_store.get(key) or (known_prices or {}).get(key) or ((baseline or {}).get("prices") or {}).get(key) or {}
             _merge_file_issues(acc, "", promo_file_issues(promos, {c: p for c, p in pr.items() if c[:1].isdigit()}, k == "promofull", now))
             desc.append(f"קובץ מבצעים{' מלא' if k == 'promofull' else ' (עדכון)'} – סניף {sid or '?'}, {len(promos):,} מבצעים")
         elif k == "stores":
@@ -511,7 +525,23 @@ def check_upload(blobs, baseline=None, now=None):
                 findings.append(F("high", "price_jump", "מחיר שקפץ או צנח פי 3 מהפרסום האחרון – לוודא שזו לא טעות הקלדה", "every_item",
                                   len(jumps), [s], [f"{nm.get(c, c)[:35]} ₪{q} → ₪{p}" for c, q, p in jumps]))
     findings.sort(key=lambda x: (SEV_ORDER[x["sev"]], -x["n"]))
-    return {"ts": now.strftime("%Y-%m-%d %H:%M"), "findings": findings, "files": desc}
+    sevs = {f["sev"] for f in findings}
+    verdict = "block" if "critical" in sevs else ("warn" if "high" in sevs else "ok")
+    return {"ts": now.strftime("%Y-%m-%d %H:%M"), "findings": findings, "files": desc, "verdict": verdict,
+            "prices": prices_by_store, "sha": sha}
+
+
+def findings_csv(rep):
+    """כל השורות לתיקון – קובץ CSV (נפתח באקסל בעברית)"""
+    import csv, io
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["חומרה", "בעיה", "פירוט", "סעיף"])
+    heb = {"critical": "קריטי", "high": "חשוב", "low": "לשיפור"}
+    for f in rep.get("findings") or []:
+        for x in (f["ex"] or [""]):
+            w.writerow([heb[f["sev"]], f["title"], x, f["law"]])
+    return ("\ufeff" + out.getvalue()).encode("utf-8")
 
 
 def save(report, path):

@@ -36,9 +36,6 @@ def digest(rep, upload=False):
         L.append(f"\n{ICON[sev]} <b>{HEAD[sev]}</b> ({len(g)})")
         L += [_line(f) for f in g[:4]]
         if len(g) > 4: L.append(f"   ועוד {len(g) - 4} סוגי תקלות – ב'פרטים'")
-    if upload:
-        crit = any(f["sev"] == "critical" for f in fs)
-        L.append("\n" + ("⛔ <b>מומלץ לא להעלות</b> לפני שבודקים את הקריטיים." if crit else "⚠️ אפשר להעלות, אבל כדאי לתקן."))
     L.append("\n<i>אלה חשדות לתקלה, לא קביעה משפטית – רק אתם יודעים אם מוצר באמת יצא מהמכירה.</i>")
     return "\n".join(L)
 

@@ -263,12 +263,12 @@ def _():
 def _():
     rep = checks.check_upload([(f"PriceFull{CH}-001-001-202612160600.xml", price_xml("001"))], baseline_from(), NOW)
     assert rep["findings"] == [] and "1" in rep["files"][0], rep
-    txt = report.digest(rep, upload=True); assert "לא נמצאו תקלות" in txt and "אפשר להעלות" in txt, txt
+    assert rep["verdict"] == "ok" and "לא נמצאו תקלות" in report.digest(rep, upload=True)
     its = [item(c, n, p, q, uq, u) for c, n, p, q, uq, u in BASE if c != "7290000000011"]
     rep = checks.check_upload([("PriceFull.xml.gz", gzip.compress(price_xml("001", its)))], baseline_from(), NOW)
     f = next(f for f in rep["findings"] if f["code"] == "upload_missing")
     assert f["sev"] == "critical" and "חלב" in f["ex"][0], f
-    assert "לא להעלות" in report.digest(rep, upload=True)
+    assert rep["verdict"] == "block"
 
 @test("בדיקה לפני העלאה: קובץ חנויות בלי סניף שפורסם אתמול; קובץ מבצעים מול המחירים של אתמול")
 def _():
@@ -289,78 +289,99 @@ def _():
 
 # ---------- הבוט ----------
 REP = None
-def fake_report(chain): return json.loads(json.dumps(REP)) if REP else None
-bot.get_report = fake_report
-bot.get_baseline = lambda chain: baseline_from()
+bot.get_report = lambda chain: json.loads(json.dumps(REP)) if REP else None
+bot.get_baseline = lambda chain: None if chain == "OTHER" else baseline_from()
 bot.save_state = lambda: None
-def msg(chat, text): bot.handle({"message": {"chat": {"id": chat}, "text": text}})
-def press(chat, data): bot.handle({"callback_query": {"id": "1", "data": data, "message": {"chat": {"id": chat}}}})
+def msg(chat, text): bot.handle({"message": {"chat": {"id": chat}, "text": text, "from": {"first_name": "דנה"}}})
+def press(chat, data): bot.handle({"callback_query": {"id": "1", "data": data, "message": {"chat": {"id": chat}}, "from": {"first_name": "דנה"}}})
+def upload(chat, name, data, size=1000):
+    bot.handle({"message": {"chat": {"id": chat}, "from": {"first_name": "דנה", "last_name": "כהן"},
+                            "document": {"file_name": name, "file_size": size, "_bytes": data}}})
 def last(): return [o for o in bot.OUT if o["method"] == "sendMessage"][-1]
 def sent(): return [o for o in bot.OUT if o["method"] == "sendMessage"]
+def btns(m=None): return [b["callback_data"] for r in (m or last()).get("reply_markup", {}).get("inline_keyboard", []) for b in r]
+MISSING = [item(c, n, p, q, uq, u) for c, n, p, q, uq, u in BASE if c != "7290000000011"]
 
-@test("בוט: /start → בחירת רשת → דוח עכשיו → פרטים → משוב נרשם")
+@test("בוט: /start מסביר את המהות (בדיקה לפני העלאה) ושואל רשת; קובץ תקין → ✅ + 'מאשר העלאה' → נרשם ביומן עם השם וטביעת אצבע")
 def _():
-    global REP
-    REP = checks.scan_chain(chain_dir(stores=("001", "002"), listed=("001", "002", "005")), "RAMI_LEVY", "רמי לוי", baseline_from(), NOW)
     bot.OUT.clear(); msg(1, "/start")
-    assert "שומר שקיפות" in last()["text"] and any(b["callback_data"] == "sub:RAMI_LEVY" for r in last()["reply_markup"]["inline_keyboard"] for b in r)
-    press(1, "sub:RAMI_LEVY"); assert bot.STATE["subs"]["1"] == ["RAMI_LEVY"]
-    press(1, "report"); t = last()["text"]
-    assert "רמי לוי" in t and "🔴" in t and "בלי קובץ מחירים" in t, t
-    press(1, "det:RAMI_LEVY:no_price_file"); assert "📜" in last()["text"] and "תקנה" in last()["text"], last()["text"]
-    press(1, "fb:RAMI_LEVY:no_price_file:1")
-    assert bot.STATE["feedback"][-1]["code"] == "no_price_file" and bot.STATE["feedback"][-1]["ok"]
-    msg(900, "דיוק"); assert "no_price_file: 1/1" in last()["text"], last()["text"]
-    n = len(sent()); msg(1, "דיוק"); assert "דיוק לפי משוב" not in last()["text"]      # רק מנהל
+    assert "לפני" in last()["text"] and "chain:RAMI_LEVY" in btns(), last()["text"]
+    press(1, "chain:RAMI_LEVY"); assert bot.STATE["chain_of"]["1"] == "RAMI_LEVY"
+    upload(1, f"PriceFull{CH}-001-001-202612160600.gz", gzip.compress(price_xml("001")))
+    t = last()["text"]; assert "תקין – אפשר להעלות" in t, t
+    ok = next(b for b in btns() if b.startswith("ok:")); press(1, ok)
+    a = bot.STATE["approvals"][-1]
+    assert "נרשם ביומן" in last()["text"] and a["who"] == "דנה כהן" and a["verdict"] == "ok" and len(a["sha"]) == 16 and not a["forced"], a
+    press(1, ok); assert "כבר אושר" in last()["text"]
+    msg(1, "יומן"); assert "יומן אישורים" in last()["text"] and "דנה כהן" in last()["text"], last()["text"]
 
-@test("בוט: שליחת קובץ → בדיקה לפני העלאה עם השוואה לפרסום האחרון")
+@test("בוט: מוצר שנשמט → ⛔ לא להעלות; אישור דורש 'כן, מאשר בכל זאת' ונרשם כ'למרות תקלה קריטית'; קובץ תיקונים CSV עם כל השורות")
 def _():
-    bot.OUT.clear(); bot.STATE["subs"]["2"] = ["RAMI_LEVY"]
-    its = [item(c, n, p, q, uq, u) for c, n, p, q, uq, u in BASE if c != "7290000000011"]
-    bot.handle({"message": {"chat": {"id": 2}, "document": {"file_name": f"PriceFull{CH}-001-001-202612160600.gz",
-                                                             "file_size": 1000, "_bytes": gzip.compress(price_xml("001", its))}}})
-    t = last()["text"]
-    assert "לפני העלאה" in t and "לא להעלות" in t and "נעלמו" in t, t
-    press(2, "udet:0"); assert "חלב" in last()["text"], last()["text"]
+    bot.OUT.clear(); bot.STATE["chain_of"]["2"] = "RAMI_LEVY"
+    upload(2, f"PriceFull{CH}-001-001-202612160600.gz", gzip.compress(price_xml("001", MISSING)))
+    t = last()["text"]; assert "לא להעלות" in t and "נעלמו" in t, t
+    b = btns(); cid = next(x for x in b if x.startswith("ok:"))[3:]
+    assert f"csv:{cid}" in b and any(x.startswith(f"udet:{cid}:") for x in b)
+    n = len(bot.STATE["approvals"]); press(2, f"ok:{cid}")
+    assert "בטוחים" in last()["text"] and len(bot.STATE["approvals"]) == n, "אושר בלי שאלה"
+    press(2, f"force:{cid}"); assert bot.STATE["approvals"][-1]["forced"] and "למרות תקלה קריטית" in last()["text"]
+    press(2, f"csv:{cid}"); d = [o for o in bot.OUT if o["method"] == "sendDocument"][-1]
+    txt = d["bytes"].decode("utf-8-sig"); assert d["name"].endswith(".csv") and "חלב" in txt and "קריטי" in txt, txt[:200]
+    press(2, f"udet:{cid}:0"); assert "חלב" in last()["text"] and "📜" in last()["text"], last()["text"]
+    press(2, last()["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+    assert bot.STATE["feedback"][-1]["code"] == "upload_missing" and bot.STATE["feedback"][-1]["ok"]
 
-@test("בוט: דוח בוקר נשלח פעם אחת ביום; התראה קריטית חדשה – פעם אחת, לא בלילה, לא על דוח ישן")
+@test("בוט: CSV מכיל את *כל* השורות (לא רק 12 דוגמאות) – 300 מוצרים שנשמטו")
 def _():
-    global REP
-    bot.OUT.clear(); bot.STATE.update(subs={"3": ["RAMI_LEVY"]}, alerted={}, digest_day="")
-    REP = checks.scan_chain(chain_dir(), "RAMI_LEVY", "רמי לוי", baseline_from(), NOW)
-    REP["ts"] = bot.il_now().strftime("%Y-%m-%d %H:%M")
-    t0 = bot.il_now().replace(hour=8, minute=35)
-    bot.tick(t0); bot.tick(t0 + timedelta(minutes=10))
-    assert len(sent()) == 1 and "דוח פרסום יומי" in sent()[0]["text"], [x["text"][:40] for x in sent()]
-    REP = checks.scan_chain(chain_dir(stores=("001",), listed=("001", "002")), "RAMI_LEVY", "רמי לוי", None, NOW)
-    REP["ts"] = bot.il_now().strftime("%Y-%m-%d %H:%M")
-    bot.tick(t0.replace(hour=23)); assert len(sent()) == 1                      # לילה – לא
-    bot.tick(t0.replace(hour=11)); bot.tick(t0.replace(hour=11, minute=30))
-    al = [x for x in sent() if "תקלה קריטית" in x["text"]]
-    assert len(al) == 1 and "בלי קובץ מחירים" in al[0]["text"], [x["text"][:60] for x in sent()]
-    REP["ts"] = "2026-01-01 07:00"; bot.STATE["alerted"] = {}
-    bot.tick(t0.replace(hour=12)); assert len([x for x in sent() if "תקלה קריטית" in x["text"]]) == 1   # דוח ישן – לא
+    big = [(f"72901{i:08d}", f"מוצר {i}", 5.0) for i in range(300)]
+    base = baseline_from(); base["prices"] = {f"{CH}-{s}": {c: p for c, n, p in big} for s in (1, 2, 3)}
+    base["names"] = {c: n for c, n, p in big}
+    rep = checks.check_upload([("PriceFull.xml", price_xml("001", [item(c, n, p, "100", "גרם", "100 גרם") for c, n, p in big[:1]]))], base, NOW)
+    f = next(f for f in rep["findings"] if f["code"] == "upload_missing")
+    assert f["n"] == 299 and len(f["ex"]) == 299, (f["n"], len(f["ex"]))
+    assert checks.findings_csv(rep).decode("utf-8-sig").count("\n") >= 300
+    assert len(checks.F("high", "x", "x", "x", ex=range(100))["ex"]) == 12                     # בסריקה היומית – עדיין 12
 
-@test("בוט 16/12: כפתור 'פרטים' לפי קוד הממצא – גם אחרי שהדוח התעדכן; ממצא שתוקן → 'כנראה תוקן'; תאריך 16/12 ולא 12/16")
+@test("בוט: קובץ לפני בחירת רשת – נשמר, שואל רשת, ונבדק מיד אחרי הבחירה")
 def _():
-    global REP
-    REP = checks.scan_chain(chain_dir(stores=("001", "002"), listed=("001", "002", "005")), "RAMI_LEVY", "רמי לוי", None, NOW)
-    bot.OUT.clear(); bot.STATE["subs"]["5"] = ["RAMI_LEVY"]; press(5, "report")
-    t = last()["text"]; assert "16/12 09:00" in t, t
-    cb = last()["reply_markup"]["inline_keyboard"][0][0]["callback_data"]; assert cb == "det:RAMI_LEVY:no_price_file", cb
-    REP["findings"].insert(0, checks.F("high", "dup_diff", "כפילות", "every_item", 1))           # הדוח התעדכן – הסדר השתנה
-    press(5, cb); assert "בלי קובץ מחירים" in last()["text"] and "סניף 5" in last()["text"], last()["text"]
-    REP["findings"] = [f for f in REP["findings"] if f["code"] != "no_price_file"]
-    press(5, cb); assert "כנראה תוקן" in last()["text"]
-    assert "7290000000001-5 7290000000001-5" not in report.digest(checks.scan_chain(chain_dir(stores=("001",), listed=("001", "005")), now=NOW))
+    bot.OUT.clear(); bot.STATE["chain_of"].pop("3", None)
+    upload(3, f"PriceFull{CH}-001-001-202612160600.gz", gzip.compress(price_xml("001")))
+    assert "לאיזו רשת" in last()["text"] and "chain:SHUFERSAL" in btns()
+    press(3, "chain:SHUFERSAL"); assert "תקין" in last()["text"], last()["text"]
 
-@test("בוט: הודעה לא מוכרת / כפתור ישן / קובץ ענק – בלי קריסה")
+@test("בוט: קובץ מבצעים אחרי קובץ מחירים – נבדק מול המחירים ששלחו עכשיו (לא של אתמול)")
 def _():
-    bot.OUT.clear()
-    msg(4, "מה זה?"); press(4, "det:RAMI_LEVY:99"); press(4, "udet:0"); press(4, "sub:NOPE"); press(4, "report")
-    bot.handle({"message": {"chat": {"id": 4}, "document": {"file_name": "a.xml", "file_size": 50 * 1024 * 1024}}})
-    assert "20MB" in last()["text"]
+    bot.OUT.clear(); bot.STATE["chain_of"]["4"] = "RAMI_LEVY"
+    its = [item(c, n, (3.0 if c == "7290000000042" else p), q, uq, u) for c, n, p, q, uq, u in BASE]   # אורז ירד ל-₪3 היום
+    upload(4, f"PriceFull{CH}-001-001-202612160600.gz", gzip.compress(price_xml("001", its)))
+    upload(4, f"PromoFull{CH}-001-001-202612160600.gz", gzip.compress(promo_xml("001", [promo("9", "אורז", ["7290000000042"], 9.9)])))
+    assert "לא זול מהמחיר הרגיל" in last()["text"], last()["text"]                     # ₪9.9 מול ₪3 של היום (לא ₪11.9 של אתמול)
+
+@test("בוט: 'רשת אחרת' – בודק בלי השוואה ואומר זאת; צילום מסך / טקסט / קובץ ענק / כפתור ישן – תשובה ברורה, בלי קריסה")
+def _():
+    bot.OUT.clear(); press(6, "chain:OTHER")
+    upload(6, "PriceFull.xml", price_xml("001")); assert "בלי השוואה לפרסום הקודם" in last()["text"], last()["text"]
+    bot.handle({"message": {"chat": {"id": 6}, "photo": [{}]}}); assert "צילום מסך" in last()["text"]
+    msg(6, "מה זה?"); assert "שלחו לי קובץ" in last()["text"]
+    upload(6, "a.xml", b"", size=50 * 1024 * 1024); assert "20MB" in last()["text"]
+    upload(6, "x.bin", b"garbage"); assert "לא להעלות" in last()["text"] or "לא הצלחתי" in last()["text"], last()["text"]
+    for d in ("ok:nope", "force:nope", "csv:nope", "udet:nope:0", "udet:x", "fb:", "chain:NOPE", "report", "zzz"): press(6, d)
+    msg(6, "דיוק"); assert "דיוק לפי משוב" not in last()["text"]                         # רק מנהל
+    msg(900, "דיוק"); assert "אישורי העלאה" in last()["text"], last()["text"]
     assert not any("השתבש" in x["text"] for x in sent())
+
+@test("בוט: דוח בוקר/התראות כבויים כברירת מחדל (המהות = בדיקה לפני העלאה); כשמופעלים – פעם ביום")
+def _():
+    global REP
+    bot.OUT.clear(); bot.STATE.update(chain_of={"7": "RAMI_LEVY"}, alerted={}, digest_day="")
+    REP = checks.scan_chain(chain_dir(), "RAMI_LEVY", "רמי לוי", baseline_from(), NOW); REP["ts"] = bot.il_now().strftime("%Y-%m-%d %H:%M")
+    t0 = bot.il_now().replace(hour=8, minute=35)
+    bot.tick(t0); assert not sent()
+    bot.DAILY = True
+    try:
+        bot.tick(t0); bot.tick(t0.replace(minute=50))
+        assert len(sent()) == 1 and "דוח פרסום יומי" in sent()[0]["text"]
+    finally: bot.DAILY = False
 
 # ---------- סיכום ----------
 ok = sum(1 for r in RESULTS if r[0])
